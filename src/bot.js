@@ -68,7 +68,7 @@ import {
 } from "./medium.js";
 import {
   buildSvPayload, bundleParts, classifySvBytes, openSvSealed,
-  openSvSealedTolerant,
+  openSvSealedTolerant, parseTar, sniffSvBytes, unwrapBase64Bytes,
   parseSvExport, parseSvHosts, parseTarGz, parseZip,
 } from "./svimport.js";
 
@@ -5294,10 +5294,22 @@ export function createBot({
     });
   }
 
+  // Safe one-line diagnostic for a rejected sv file: detected
+  // type + size (+ header line/iteration counts), never content.
+  function svDiagnostic(bytes) {
+    const sniff = sniffSvBytes(bytes ?? new Uint8Array());
+    let detail = `${sniff.type}, ${Math.max(1, Math.round(sniff.size / 1024))} KB`;
+    if (sniff.type === "svvault2") {
+      detail += `, ${sniff.lines} lines, ${sniff.iterations ?? "?"} iterations`;
+    }
+    return T("importsv_detected", detail);
+  }
+
   async function importSvArchive(chatId, serverId, bytes, kind,
       passwordTried = null) {
-    const files = kind === "zip"
-      ? await parseZip(bytes) : await parseTarGz(bytes);
+    const files = kind === "zip" ? await parseZip(bytes)
+      : kind === "tar" ? parseTar(bytes)
+      : await parseTarGz(bytes);
     if (!files) return false;
     const parts = bundleParts(files);
     if (!parts.hostsText && !parts.vaultBytes && !parts.keys.size) {
@@ -6905,9 +6917,18 @@ export function createBot({
       if (state?.step === "importsv_file" ||
           state?.step === "importsv_hosts_file") {
         await deleteUserMessage(chatId, message.message_id);
-        const bytes = await tg.downloadFileBytes(
+        let bytes = await tg.downloadFileBytes(
           message.document.file_id, MAX_BACKUP_BYTES);
-        const kind = bytes ? classifySvBytes(bytes) : null;
+        let kind = bytes ? classifySvBytes(bytes) : null;
+        if (kind === "base64") {
+          // A base64 text wrapper around the real file: peel one
+          // level and classify the inner payload.
+          const inner = unwrapBase64Bytes(bytes);
+          if (inner) {
+            bytes = inner;
+            kind = classifySvBytes(bytes);
+          }
+        }
         if (state.step === "importsv_file") {
           if (kind === "sealed") {
             const nonce = holdPut({ bytes });
@@ -6918,7 +6939,7 @@ export function createBot({
             await ask(chatId, null, T("importsv_ask_password"));
             return;
           }
-          if (kind === "targz" || kind === "zip") {
+          if (kind === "targz" || kind === "zip" || kind === "tar") {
             if (await importSvArchive(
                 chatId, state.serverId ?? null, bytes, kind)) return;
           } else if (kind === "hosts" || kind === "export") {
@@ -6931,7 +6952,8 @@ export function createBot({
               return;
             }
           }
-          await ask(chatId, null, T("importsv_bad_file"));
+          await ask(chatId, null,
+            `${T("importsv_bad_file")}\n${svDiagnostic(bytes)}`);
           return;
         }
         // importsv_hosts_file: vault entries / keys are held; this
@@ -6956,9 +6978,10 @@ export function createBot({
             });
             return;
           }
-        } else if (kind === "targz" || kind === "zip") {
-          const files = kind === "zip"
-            ? await parseZip(bytes) : await parseTarGz(bytes);
+        } else if (kind === "targz" || kind === "zip" || kind === "tar") {
+          const files = kind === "zip" ? await parseZip(bytes)
+            : kind === "tar" ? parseTar(bytes)
+            : await parseTarGz(bytes);
           if (files) {
             const parts = bundleParts(files);
             holdDrop(state.nonce);
@@ -6974,7 +6997,7 @@ export function createBot({
           }
         }
         await ask(chatId, null,
-          `${T("importsv_bad_file")}\n${T("importsv_ask_hosts_file")}`);
+          `${T("importsv_bad_file")}\n${svDiagnostic(bytes)}\n${T("importsv_ask_hosts_file")}`);
         return;
       }
       if (state?.step === "restore_file") {
@@ -7247,7 +7270,8 @@ export function createBot({
         await store.setState(state.serverId
           ? { step: "ready", serverId: state.serverId } : null);
         await editOrSend(chatId, await trackedCard(chatId),
-          T("importsv_bad_format"), null);
+          `${T("importsv_bad_format")}\n${svDiagnostic(hold.bytes)}`,
+          null);
         return;
       }
       if (!opened) {

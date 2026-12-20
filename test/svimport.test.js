@@ -11,8 +11,9 @@ import { createBot } from "../src/bot.js";
 import { validateBackupPayload } from "../src/medium.js";
 import {
   buildSvPayload, bundleParts, classifySvBytes, openSvSealed,
-  openSvSealedDetailed, openSvSealedTolerant,
-  parseSvExport, parseSvHosts, parseTarGz, parseZip,
+  openSvSealedDetailed, openSvSealedTolerant, parseTar,
+  parseSvExport, parseSvHosts, parseTarGz, parseZip, sniffSvBytes,
+  unwrapBase64Bytes,
 } from "../src/svimport.js";
 import {
   MemoryStore, FakeTg, FakeSsh, msg, cb, docMsg,
@@ -647,4 +648,46 @@ test("format problems are not reported as a wrong password", async () => {
     REAL_SVBAK.replace("\n600000\n", "\n9000000\n"));
   assert.deepEqual(await openSvSealedDetailed(huge, BACKUP_PW),
     { ok: false, reason: "iterations" });
+});
+
+// Regression (2026-12-20): a real .svbak was refused as
+// bad-format. Variants another sv build/tool can produce must
+// open: cipher wrapped over lines, upper-case hex, a base64 text
+// wrapper, and a plain tar bundle. The diagnostic names the
+// detected type so an unknown variant is identifiable.
+test("wrapped cipher lines and upper-case hex still open", async () => {
+  const lines = REAL_SVBAK.trim().split("\n");
+  const wrapped = [
+    lines[0], lines[1], lines[2].toUpperCase(),
+    ...lines[3].match(/.{1,64}/g),
+    lines[4].toUpperCase(), "",
+  ].join("\r\n");
+  // MAC was computed over the lower-case salt spelling; the
+  // parser must retry that spelling before refusing.
+  const opened = await openSvSealed(
+    new TextEncoder().encode(wrapped), BACKUP_PW);
+  assert.equal(opened?.kind, "tar");
+});
+
+test("base64 wrapper, plain tar, and sniff diagnostic", async () => {
+  const inner = svbakBytes();
+  const wrapped = new TextEncoder().encode(
+    Buffer.from(inner).toString("base64").replace(/(.{64})/g, "$1\n"));
+  assert.equal(classifySvBytes(wrapped), "base64");
+  assert.deepEqual(unwrapBase64Bytes(wrapped), inner);
+  assert.equal(sniffSvBytes(wrapped).type, "base64");
+
+  const plainTar = Buffer.concat([
+    tarEntry(".ssh/sv_hosts", HOSTS_TEXT), Buffer.alloc(1024),
+  ]);
+  assert.equal(classifySvBytes(new Uint8Array(plainTar)), "tar");
+  const files = parseTar(new Uint8Array(plainTar));
+  assert.match(bundleParts(files).hostsText, /Host jumpbox/);
+
+  const sniff = sniffSvBytes(new TextEncoder().encode(REAL_SVBAK));
+  assert.equal(sniff.type, "svvault2");
+  assert.equal(sniff.lines, 5);
+  assert.equal(sniff.iterations, 600000);
+  assert.equal(sniffSvBytes(new Uint8Array([1, 2, 3])).type, "binary");
+  assert.equal(sniffSvBytes(new Uint8Array()).type, "empty");
 });

@@ -58,9 +58,14 @@ function bytesToHex(bytes) {
 }
 
 function base64ToBytes(text) {
-  const clean = String(text).replace(/\s+/g, "");
-  if (!clean || clean.length % 4 !== 0 ||
-      !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return null;
+  // Accept standard and URL-safe alphabets, with or without padding:
+  // a backup that passed through another tool may carry either.
+  let clean = String(text).replace(/\s+/g, "")
+    .replace(/-/g, "+").replace(/_/g, "/");
+  if (!clean || !/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) return null;
+  clean = clean.replace(/=+$/, "");
+  if (clean.length % 4 === 1) return null;
+  while (clean.length % 4) clean += "=";
   try {
     const bin = atob(clean);
     return Uint8Array.from(bin, (c) => c.charCodeAt(0));
@@ -378,33 +383,53 @@ export async function openSvSealedDetailed(bytes, password) {
     const lines = text.replace(/^\uFEFF/, "").split("\n")
       .map((line) => line.replace(/\r$/, "").trim())
       .filter((line) => line !== "");
-    if (lines.length !== 5 || lines[0] !== "SVVAULT2") {
+    // Canonical sv writes exactly five lines, but accept a cipher
+    // body wrapped over several lines (other tools wrap base64)
+    // and upper-case hex: the MAC line is last, the cipher is
+    // everything between the salt line and it.
+    if (lines.length < 5 || lines[0] !== "SVVAULT2") {
       return fail("bad-format");
     }
-    const [, iterText, saltHex, cipherB64, macHex] = lines;
-    if (!/^\d+$/.test(iterText) || !/^[0-9a-f]{16}$/.test(saltHex) ||
-        !/^[0-9a-f]{64}$/.test(macHex)) {
+    const iterText = lines[1];
+    const saltHexRaw = lines[2];
+    const cipherB64 = lines.slice(3, -1).join("");
+    const macHexRaw = lines[lines.length - 1];
+    if (!/^\d+$/.test(iterText) ||
+        !/^[0-9a-fA-F]{16}$/.test(saltHexRaw) ||
+        !/^[0-9a-fA-F]{64}$/.test(macHexRaw)) {
       return fail("bad-format");
     }
+    const saltHex = saltHexRaw.toLowerCase();
+    const macHex = macHexRaw.toLowerCase();
     const iterations = Number(iterText);
     if (iterations < SV_MIN_ITERATIONS) return fail("bad-format");
     if (iterations > SV_MAX_ITERATIONS) return fail("iterations");
     const cipher = base64ToBytes(cipherB64);
     if (!cipher) return fail("bad-format");
-    // MAC key: separate PBKDF2 output under a derived salt.
-    const macSaltHex = bytesToHex(new Uint8Array(
-      await crypto.subtle.digest(
-        "SHA-256", new TextEncoder().encode(`${saltHex}mac`))))
-      .slice(0, 16);
-    const macKeyBytes = (await pbkdf2Bits(
-      password, hexToBytes(macSaltHex), iterations, 384)).slice(0, 32);
-    const macKey = await crypto.subtle.importKey(
-      "raw", macKeyBytes, { name: "HMAC", hash: "SHA-256" },
-      false, ["sign"]);
-    const mac = bytesToHex(new Uint8Array(await crypto.subtle.sign(
-      "HMAC", macKey,
-      new TextEncoder().encode(
-        `SVVAULT2\n${iterText}\n${saltHex}\n${cipherB64}`))));
+    // MAC key: separate PBKDF2 output under a derived salt. sv
+    // derives it from the salt text as written; try that first,
+    // then the lower-case spelling, so an upper-case salt file
+    // still verifies. The MAC covers header, salt and cipher text
+    // exactly as sv wrote them (unwrapped cipher).
+    const macFor = async (saltSpelling) => {
+      const macSaltHex = bytesToHex(new Uint8Array(
+        await crypto.subtle.digest(
+          "SHA-256", new TextEncoder().encode(`${saltSpelling}mac`))))
+        .slice(0, 16);
+      const macKeyBytes = (await pbkdf2Bits(
+        password, hexToBytes(macSaltHex), iterations, 384)).slice(0, 32);
+      const macKey = await crypto.subtle.importKey(
+        "raw", macKeyBytes, { name: "HMAC", hash: "SHA-256" },
+        false, ["sign"]);
+      return bytesToHex(new Uint8Array(await crypto.subtle.sign(
+        "HMAC", macKey,
+        new TextEncoder().encode(
+          `SVVAULT2\n${iterText}\n${saltSpelling}\n${cipherB64}`))));
+    };
+    let mac = await macFor(saltHexRaw);
+    if (mac !== macHex && saltHexRaw !== saltHex) {
+      mac = await macFor(saltHex);
+    }
     let diff = mac.length ^ macHex.length;
     for (let i = 0; i < Math.min(mac.length, macHex.length); i++) {
       diff |= mac.charCodeAt(i) ^ macHex.charCodeAt(i);
@@ -497,7 +522,17 @@ export async function parseTarGz(bytes) {
   if (!(bytes instanceof Uint8Array) || !isGzip(bytes) ||
       bytes.length > 32 * 1024 * 1024) return null;
   const tar = await inflateCapped(bytes, "gzip", SV_MAX_TOTAL_BYTES);
-  if (!tar || tar.length % 512 !== 0) return null;
+  if (!tar) return null;
+  return parseTar(tar);
+}
+
+/** Parses a plain (uncompressed) tar bundle; same rules as
+ * parseTarGz. */
+export function parseTar(tar) {
+  if (!(tar instanceof Uint8Array) ||
+      tar.length > SV_MAX_TOTAL_BYTES || tar.length % 512 !== 0) {
+    return null;
+  }
   const out = new Map();
   let entries = 0;
   let at = 0;
@@ -688,16 +723,25 @@ export function bundleParts(files) {
   return { hostsText, vaultBytes, keys };
 }
 
+const isZip = (bytes) =>
+  bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b &&
+  ((bytes[2] === 0x03 && bytes[3] === 0x04) ||
+   (bytes[2] === 0x05 && bytes[3] === 0x06) ||
+   (bytes[2] === 0x07 && bytes[3] === 0x08));
+
+const isTar = (bytes) =>
+  bytes.length >= 512 && bytes.length % 512 === 0 &&
+  decodeText(bytes.slice(257, 262)) === "ustar";
+
 /** Classifies an uploaded file by content, never by name:
- * "sealed" | "targz" | "zip" | "hosts" | "export" | null. */
+ * "sealed" | "targz" | "tar" | "zip" | "hosts" | "export" |
+ * "base64" | null. "base64" is a text wrapper around one of the
+ * binary kinds; unwrapBase64Bytes peels it. */
 export function classifySvBytes(bytes) {
   if (!(bytes instanceof Uint8Array) || !bytes.length) return null;
   if (isGzip(bytes)) return "targz";
-  if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b &&
-      ((bytes[2] === 0x03 && bytes[3] === 0x04) ||
-       (bytes[2] === 0x05 && bytes[3] === 0x06))) {
-    return "zip";
-  }
+  if (isZip(bytes)) return "zip";
+  if (isTar(bytes)) return "tar";
   const head = decodeText(bytes.slice(0, 8));
   if (head === "Salted__") return "sealed";
   const text = decodeText(bytes);
@@ -709,7 +753,65 @@ export function classifySvBytes(bytes) {
       /^name\s*,\s*host\s*,\s*port\s*,\s*user\s*,\s*key\b/i.test(clean)) {
     return "export";
   }
+  if (unwrapBase64Bytes(bytes)) return "base64";
   return null;
+}
+
+/** If the file is base64 text wrapping a recognisable sv payload
+ * (sealed, tar.gz, tar, zip), returns the inner bytes; else null.
+ * One level only, size-capped. */
+export function unwrapBase64Bytes(bytes) {
+  if (!(bytes instanceof Uint8Array) ||
+      bytes.length > 12 * 1024 * 1024) return null;
+  const text = decodeText(bytes);
+  if (text === null) return null;
+  const clean = text.replace(/^\uFEFF/, "").trim();
+  if (clean.length < 32) return null;
+  if (!/^[A-Za-z0-9+/=_-]+$/.test(clean.replace(/\s+/g, ""))) {
+    return null;
+  }
+  const inner = base64ToBytes(clean);
+  if (!inner || inner.length < 16) return null;
+  const kind = isGzip(inner) || isZip(inner) || isTar(inner) ||
+    decodeText(inner.slice(0, 8)) === "Salted__" ||
+    (decodeText(inner)?.replace(/^\uFEFF/, "").trimStart()
+      .startsWith("SVVAULT2") ?? false);
+  return kind ? inner : null;
+}
+
+/** Safe diagnostic for a rejected file: detected type and size
+ * only, never content. For an SVVAULT2 file also the line count
+ * and iteration count (header fields, not secrets), which is
+ * exactly what distinguishes a wrapped/foreign variant. */
+export function sniffSvBytes(bytes) {
+  if (!(bytes instanceof Uint8Array) || !bytes.length) {
+    return { type: "empty", size: 0 };
+  }
+  const size = bytes.length;
+  if (isGzip(bytes)) return { type: "gzip", size };
+  if (isZip(bytes)) return { type: "zip", size };
+  if (isTar(bytes)) return { type: "tar", size };
+  if (decodeText(bytes.slice(0, 8)) === "Salted__") {
+    return { type: "openssl-salted", size };
+  }
+  const text = decodeText(bytes);
+  if (text === null ||
+      /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(text)) {
+    return { type: "binary", size };
+  }
+  const clean = text.replace(/^\uFEFF/, "").trimStart();
+  if (clean.startsWith("SVVAULT2")) {
+    const lines = clean.split("\n")
+      .map((line) => line.trim()).filter(Boolean);
+    const iterations = /^\d+$/.test(lines[1] ?? "")
+      ? Number(lines[1]) : null;
+    return { type: "svvault2", size, lines: lines.length, iterations };
+  }
+  if (clean.startsWith("SVVAULT")) return { type: "svvault-other", size };
+  if (/^[ \t]*host[\s=]/im.test(clean)) return { type: "hosts", size };
+  if (clean.startsWith("[")) return { type: "json", size };
+  if (unwrapBase64Bytes(bytes)) return { type: "base64", size };
+  return { type: "text", size };
 }
 
 // ------------------------------------------------------------ payload
