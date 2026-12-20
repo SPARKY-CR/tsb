@@ -1,0 +1,34 @@
+# Dependencies and build output
+node_modules/
+dist/
+.wrangler/
+
+# Local config and secrets — never commit real values.
+# Your wrangler.toml (real database id) stays local; only
+# wrangler.toml.example with placeholders is tracked.
+wrangler.toml
+*.local.json
+*.local.toml
+.env
+.env.*
+!.env.example
+config.json
+.dev.vars
+.dev.vars.*
+
+# Keys and credential material
+*.pem
+*.key
+*.p12
+id_rsa*
+id_ed25519*
+id_ecdsa*
+
+# Backups exported from the bot
+*.backup.json
+ssh-bot-backup*
+
+# OS / editor noise
+.DS_Store
+__pycache__/
+*.pyc

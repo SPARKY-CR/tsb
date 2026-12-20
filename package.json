@@ -1,0 +1,22 @@
+{
+  "name": "telegram-server-bot",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "esbuild src/worker.js --bundle --format=esm --platform=browser --conditions=worker --external:cloudflare:sockets --outfile=dist/worker.js",
+    "test": "node --test test/*.test.js",
+    "check": "bash ci/build.sh"
+  },
+  "dependencies": {
+    "edgeport": "1.1.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "ssh2": "^2.0.0"
+  }
+}

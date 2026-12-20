@@ -1,0 +1,16 @@
+CREATE TABLE IF NOT EXISTS kv (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS servers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  host TEXT NOT NULL,
+  port INTEGER NOT NULL,
+  username TEXT NOT NULL,
+  cred_enc TEXT NOT NULL,
+  host_fingerprint TEXT,
+  cwd TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);

@@ -1,0 +1,39 @@
+# Template only: replace the database id with your own.
+# Secrets are NEVER written here. Set them in the dashboard or with
+# wrangler secret put:
+#   BOT_TOKEN       optional; Telegram bot token from BotFather. If
+#                   unset, the owner pastes it once on the Worker's
+#                   /setup page and it is stored encrypted in D1.
+#                   If set here, it takes priority and /setup locks.
+#   WEBHOOK_SECRET  random string, also given to Telegram setWebhook
+#   SETUP_CODE      long random one-time code (>= 32 chars, generated random): unlocks
+#                   /setup once, then claims ownership in the bot
+#   CRED_KEY        long random secret; credentials are AES-GCM
+#                   encrypted with a key derived from it. Losing or
+#                   changing it makes stored credentials unreadable.
+
+name = "ssh-bot"
+main = "src/worker.js"
+compatibility_date = "2025-09-01"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+# Alert checks + scheduled commands every 10 minutes. With the
+# API deploy script this is set through the schedules endpoint
+# instead (scripts/deploy.py); both point at the same handler.
+[triggers]
+crons = ["*/10 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ssh-bot-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[[durable_objects.bindings]]
+name = "BOT_DO"
+class_name = "BotDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BotDO"]
