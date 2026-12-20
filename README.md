@@ -238,21 +238,6 @@ Never commit them; `.gitignore` covers local config and your
 `wrangler.toml` (only `wrangler.toml.example`, with placeholders,
 is tracked).
 
-## Screenshots
-
-<!-- Placeholder: add real screenshots here before publishing.
-     Suggested shots, all with fake server names/data only:
-     1. Server list with reachability dots.
-     2. Server summary card (/info).
-     3. Output card after a typed command in a live session.
-     4. The "/" fixed-command menu.
-     5. File browser (/files).
-     6. The one-time /setup page.
-     Never publish screenshots containing real hostnames, IPs,
-     usernames, chat IDs or tokens. -->
-
-_Screenshots to be added (server list, summary card, output card,
-`/` menu, file browser, setup page) — with fake data only._
 
 ## Honest limits
 
