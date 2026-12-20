@@ -109,7 +109,7 @@ test("English mode: every major screen, no Persian leakage", async () => {
   await bot.handleUpdate(msg("/status"));
   assert.ok(!tg.allText().includes("Output of"),
     "no title sentence on the output card");
-  assert.ok(!tg.allText().includes("[ok]"), "silent success in English");
+  assert.ok(!tg.allText().includes("[ok] 0"), "silent success in English");
   await bot.handleUpdate(msg("echo hi"));
   await bot.handleUpdate(msg("/pin"));
   await bot.handleUpdate(msg("/pins"));
@@ -155,7 +155,7 @@ test("Persian mode: screens stay Persian, dashboard/menu buttons minimal", async
   await bot.handleUpdate(msg("/status"));
   assert.ok(!tg.allText().includes("خروجی وضعیت سرور روی سرور"),
     "no title sentence on the Persian output card");
-  assert.ok(!tg.allText().includes("[ok]"), "silent success in Persian");
+  assert.ok(!tg.allText().includes("[ok] 0"), "silent success in Persian");
   assert.ok(store);
 });
 

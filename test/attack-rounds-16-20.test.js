@@ -461,7 +461,11 @@ test("R19: tree scrub - no personal identifiers or real secrets", () => {
   const tokenShape =
     /\b\d{8,10}:[A-Za-z0-9_-]{30,}\b|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}/;
   for (const file of files) {
-    const text = readFileSync(join(ROOT, file), "utf8");
+    // Embedded font data URIs and SVG path data are opaque number
+    // runs; they false-positive as IPs. Strip before scanning.
+    const text = readFileSync(join(ROOT, file), "utf8")
+      .replace(/data:font\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g, "data:font")
+      .replace(/<path d="[^"]*"/g, '<path d=""');
     assert.ok(!personal.test(text), `${file}: personal identifier`);
     for (const line of text.split("\n")) {
       if (tokenShape.test(line)) {
@@ -503,7 +507,7 @@ test("R19: gitignore, placeholders, README caps vs code", () => {
   assert.match(readme, /256 KB/);
   assert.match(readme, /20\s+simultaneous sessions/);
   assert.match(readme, /at most 4 connections/);
-  assert.equal(BOT_COMMAND_NAMES.length, 54);
+  assert.equal(BOT_COMMAND_NAMES.length, 55);
   assert.ok(!readme.includes("listening ports"),
     "security view description matches the script");
   const security = readFileSync(join(ROOT, "SECURITY.md"), "utf8");

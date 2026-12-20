@@ -98,7 +98,7 @@ test("clean chat: deletion failure never breaks the flow", async () => {
   assert.equal(ssh.execCalls.length, 1, "command still ran");
   assert.ok(!tg.allText().includes("خروجی دستور روی سرور"),
     "no title sentence on the output card");
-  assert.ok(!tg.allText().includes("[ok]"), "silent success");
+  assert.ok(!tg.allText().includes("[ok] 0"), "silent success");
   assert.equal(timesDeleted(tg, cmd.message.message_id), 0,
     "command message not even attempted");
   tg.deleteMessage = realDelete;

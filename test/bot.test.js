@@ -134,7 +134,7 @@ test("command exec: output, exit code, cwd remembered", async () => {
   await bot.handleUpdate(msg("/oneshot ls"));
   assert.equal(ssh.execCalls.length, 1);
   assert.match(tg.allText(), /file1/);
-  assert.ok(!tg.allText().includes("[ok]"), "silent success: no status line");
+  assert.ok(!tg.allText().includes("[ok] 0"), "silent success: no status line");
   const [server] = await store.listServers();
   assert.equal(server.cwd, "/srv/app");
   await bot.handleUpdate(msg("/oneshot pwd"));

@@ -83,6 +83,21 @@ const PAGE_HEADERS = {
     "base-uri 'none'; frame-ancestors 'none'",
 };
 
+// Telegram-vibe markup: chat header with bot avatar + online
+// status, message bubbles on the dark blue-grey chat background,
+// blue accent. Pure markup/CSS; form fields and logic unchanged.
+const PLANE_SVG =
+  `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M21.9 2.1 2.7 9.5c-.9.35-.88 1.63.03 1.96l4.7 1.7 1.8 5.6c.24.74 1.14.97 1.7.44l2.55-2.4 4.85 3.58c.72.53 1.76.14 1.94-.73l2.75-15.9c.18-1.02-.83-1.85-1.72-1.55ZM8.6 12.2 18.9 5.4 10.1 13l-.5 3.2-1-4Z"/></svg>`;
+
+function chatHeader(lang) {
+  const other = lang === "fa" ? "en" : "fa";
+  return `<header>
+  <div class="avatar"><svg viewBox="0 0 512 512" width="42" height="42" aria-hidden="true"><defs><linearGradient id="gx" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#37aee2"/><stop offset="1" stop-color="#1e96c8"/></linearGradient></defs><circle cx="256" cy="256" r="256" fill="url(#gx)"/><path d="M392 128 150 226 238 262 272 368 318 288 392 128Z" fill="#fff"/><path d="M238 262 392 128 272 368 262 292Z" fill="#d7eefb"/></svg></div>
+  <div class="who"><div class="name"><bdi>tsb bot</bdi></div><div class="status">${t(lang, "setup_bot_status")}</div></div>
+  <a class="toggle" href="/setup?lang=${other}">${t(lang, "setup_toggle")}</a>
+</header>`;
+}
+
 function page(bodyHtml, status = 200, lang = "fa") {
   lang = normalizeLang(lang);
   const html = `<!doctype html>
@@ -93,67 +108,82 @@ function page(bodyHtml, status = 200, lang = "fa") {
 <title>${t(lang, "setup_title")}</title>
 <style>
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 24px 16px; background: #0f1115; color: #e8eaed;
+  body { margin: 0; background: #0e1621; color: #fff; min-height: 100vh;
     font-family: Vazirmatn, system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif;
-    line-height: 1.9; }
-  main { max-width: 430px; margin: 0 auto; background: #171a21;
-    border: 1px solid #262b36; border-radius: 16px; padding: 24px 20px; }
-  h1 { font-size: 20px; margin: 0 0 8px; }
-  p { margin: 8px 0; color: #c3c9d4; font-size: 15px; }
-  label { display: block; margin: 18px 0 6px; font-weight: 600; font-size: 15px; }
-  input { width: 100%; padding: 12px; border-radius: 10px; font-size: 16px;
-    border: 1px solid #333a48; background: #0f1115; color: #e8eaed;
-    direction: ltr; text-align: left; }
-  input:focus { outline: 2px solid #2f6fed; border-color: transparent; }
-  button { width: 100%; margin-top: 22px; padding: 13px; border: 0;
-    border-radius: 10px; background: #2f6fed; color: #fff; font-size: 16px;
-    font-weight: 700; font-family: inherit; cursor: pointer; }
-  .error { background: #3a1d22; border: 1px solid #6e2b35; color: #ffb4bc;
-    border-radius: 10px; padding: 10px 12px; font-size: 15px; }
-  .ok { background: #17301f; border: 1px solid #245c36; color: #a7e8bc;
-    border-radius: 10px; padding: 10px 12px; font-size: 15px; }
-  a.bot { display: block; text-align: center; margin-top: 16px; padding: 12px;
-    border-radius: 10px; background: #1d2738; color: #8db4ff;
-    text-decoration: none; font-weight: 700; direction: ltr; }
+    line-height: 1.9;
+    background-image: radial-gradient(#17212b 1px, transparent 1.4px);
+    background-size: 22px 22px; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+    background: #17212b; border-bottom: 1px solid #0b1119;
+    position: sticky; top: 0; }
+  .avatar { flex: none; width: 42px; height: 42px; border-radius: 50%;
+    overflow: hidden; }
+  .who { flex: 1; min-width: 0; line-height: 1.45; }
+  .name { font-weight: 700; font-size: 16px; }
+  .status { color: #5288c1; font-size: 13px; }
+  a.toggle { flex: none; color: #fff; background: #242f3d;
+    text-decoration: none; font-weight: 700; font-size: 14px;
+    padding: 7px 16px; border-radius: 999px; }
+  main { max-width: 480px; margin: 0 auto; padding: 18px 14px 28px; }
+  .bubble { background: #182533; border-radius: 14px;
+    border-start-start-radius: 4px; padding: 14px 16px;
+    margin-bottom: 10px; box-shadow: 0 1px 2px rgba(0,0,0,.35); }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  p { margin: 6px 0; color: #d7e3f0; font-size: 15px; }
   .warn { color: #f2c94c; }
-  a.toggle { display: inline-block; margin-bottom: 12px; color: #8db4ff;
-    text-decoration: none; font-weight: 700; }
+  .error { background: #3a1d22; color: #ffb4bc; }
+  .ok { background: #17301f; color: #a7e8bc; }
+  label { display: block; margin: 14px 0 6px; font-weight: 600;
+    font-size: 14px; color: #a9c6e2; }
+  input { width: 100%; padding: 12px 14px; border-radius: 12px;
+    font-size: 16px; border: 1px solid #242f3d; background: #17212b;
+    color: #fff; direction: ltr; text-align: left; }
+  input:focus { outline: 2px solid #5288c1; border-color: transparent; }
+  button { width: 100%; margin-top: 18px; padding: 13px; border: 0;
+    border-radius: 12px; background: #5288c1; color: #fff;
+    font-size: 16px; font-weight: 700; font-family: inherit;
+    cursor: pointer; display: flex; align-items: center;
+    justify-content: center; gap: 8px; }
+  button:active { background: #43729f; }
+  a.bot { display: block; text-align: center; margin-top: 10px;
+    padding: 12px; border-radius: 12px; background: #242f3d;
+    color: #7fc7ea; text-decoration: none; font-weight: 700;
+    direction: ltr; }
 </style>
 </head>
-<body><main>${bodyHtml}</main></body>
+<body>${chatHeader(lang)}<main>${bodyHtml}</main></body>
 </html>`;
   return new Response(html, { status, headers: PAGE_HEADERS });
-}
-
-function toggleLink(lang) {
-  const other = lang === "fa" ? "en" : "fa";
-  return `<a class="toggle" href="/setup?lang=${other}">${t(lang, "setup_toggle")}</a>`;
 }
 
 function formPage(error = null, status = 200, lang = "fa") {
   lang = normalizeLang(lang);
   return page(`
-${toggleLink(lang)}
+<div class="bubble">
 <h1>${t(lang, "setup_title")}</h1>
 <p>${t(lang, "setup_intro")}</p>
 <p class="warn">${t(lang, "setup_warn")}</p>
-${error ? `<p class="error">${escapeHtml(error)}</p>` : ""}
+</div>
+${error ? `<div class="bubble error">${escapeHtml(error)}</div>` : ""}
+<div class="bubble">
 <form method="post" action="/setup" autocomplete="off">
   <input type="hidden" name="lang" value="${lang}">
   <label for="code">${t(lang, "setup_code_label")}</label>
   <input id="code" name="code" type="password" autocomplete="off" required maxlength="200">
   <label for="token">${t(lang, "setup_token_label")}</label>
   <input id="token" name="token" type="password" autocomplete="off" required maxlength="200">
-  <button type="submit">${t(lang, "setup_submit")}</button>
-</form>`, status, lang);
+  <button type="submit">${PLANE_SVG}${t(lang, "setup_submit")}</button>
+</form>
+</div>`, status, lang);
 }
 
 function lockedPage(status = 200, lang = "fa") {
   lang = normalizeLang(lang);
   return page(`
-${toggleLink(lang)}
+<div class="bubble">
 <h1>${t(lang, "setup_title")}</h1>
-<p>${t(lang, "setup_locked")}</p>`, status, lang);
+<p>${t(lang, "setup_locked")}</p>
+</div>`, status, lang);
 }
 
 export async function handleSetupGet(env, store, lang = "fa") {
@@ -367,8 +397,12 @@ export async function handleSetupPost(request, { env, store, fetchImpl, now = Da
   await store.kvSet(SETUP_DONE_KEY, "1");
   const username = escapeHtml(me.username);
   return page(`
+<div class="bubble ok">
 <h1>${t(lang, "setup_done_title")}</h1>
-<p class="ok">${t(lang, "setup_done_ok")}</p>
+<p>${t(lang, "setup_done_ok")}</p>
+</div>
+<div class="bubble">
+<p>${t(lang, "setup_next_step")}</p>
 <a class="bot" href="https://t.me/${encodeURIComponent(me.username)}">@${username}</a>
-<p>${t(lang, "setup_next_step")}</p>`, 200, lang);
+</div>`, 200, lang);
 }
