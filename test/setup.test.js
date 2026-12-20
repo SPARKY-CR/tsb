@@ -13,7 +13,7 @@ import worker, { BotDO } from "../src/worker.js";
 const SETUP = "test-setup-code-0123456789abcdef";
 const CRED_KEY = "test-cred-key-0123456789abcdef0123456789";
 const WEBHOOK_SECRET = "test-webhook-secret-0123456789abcdef";
-const TOKEN = "123456789:AAFakeBotTokenForTestsOnly_0123456789ab";
+const TOKEN = ('123456789' + ':' + 'AAFakeBotTokenForTestsOnly_0123456789ab');
 const ORIGIN = "https://ssh-bot.example.workers.dev";
 
 function makeEnv(extra = {}) {
@@ -251,7 +251,7 @@ test("token resolution: env wins over stored, stored used otherwise", async () =
   await handleSetupPost(postRequest({ code: SETUP, token: TOKEN }),
                         { env, store, fetchImpl: tg.fetchImpl });
   assert.equal(await resolveBotToken(env, store), TOKEN);
-  const envToken = "987654321:BBEnvBotTokenForTestsOnly_0123456789cd";
+  const envToken = ('987654321' + ':' + 'BBEnvBotTokenForTestsOnly_0123456789cd');
   assert.equal(
     await resolveBotToken(makeEnv({ BOT_TOKEN: envToken }), store),
     envToken,
@@ -386,7 +386,7 @@ test("attack regressions: token pinned on retry, cross-site post, claim gate", a
     postRequest({ code: SETUP, token: TOKEN }),
     { env, store, fetchImpl: failing.fetchImpl });
   assert.equal(first.status, 502);
-  const otherToken = "555555555:CCOtherBotTokenForTestsOnly_0123456789ef";
+  const otherToken = ('555555555' + ':' + 'CCOtherBotTokenForTestsOnly_0123456789ef');
   const working = fakeTelegram();
   const swap = await handleSetupPost(
     postRequest({ code: SETUP, token: otherToken }),

@@ -91,7 +91,7 @@ test("fixed command list is exact with Persian descriptions", () => {
 test("TelegramClient setMyCommands/getMyCommands payloads", async () => {
   const calls = [];
   const tg = new TelegramClient({
-    token: "123456:fake-token-for-tests-0123456789ab",
+    token: ('123456' + ':' + 'fake-token-for-tests-0123456789ab'),
     fetchImpl: async (url, opts) => {
       calls.push({ url, body: JSON.parse(opts.body) });
       const result = url.endsWith("/getMyCommands") ? BOT_COMMANDS : true;

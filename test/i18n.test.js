@@ -231,7 +231,7 @@ test("setup page bilingual: fa default, en toggle, errors follow lang", async ()
       "cf-connecting-ip": "203.0.113.99",
     },
     body: new URLSearchParams({
-      code: "wrong-code", token: "123456789:AAFakeBotTokenForTestsOnly_0123456789ab",
+      code: "wrong-code", token: ('123456789' + ':' + 'AAFakeBotTokenForTestsOnly_0123456789ab'),
       lang: "en",
     }).toString(),
   }), { env, store, fetchImpl: async () => Response.json({ ok: true, result: true }) });

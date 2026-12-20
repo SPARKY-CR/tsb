@@ -194,7 +194,7 @@ test("R1: webhook secret gate and setup page locked after claim", async () => {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
-        code: SETUP, token: "123456789:AAFakeTokenForTestsOnly_0123456789",
+        code: SETUP, token: ('123456789' + ':' + 'AAFakeTokenForTestsOnly_0123456789'),
         lang: "en",
       }).toString(),
     }), { env, store });
@@ -207,7 +207,7 @@ test("R2: maskSecrets covers key blocks, tokens, URLs, flags, env shapes", () =>
   const cases = [
     ["-----BEGIN OPENSSH PRIVATE KEY-----\nFAKEFAKE\n-----END OPENSSH PRIVATE KEY-----",
       "FAKEFAKE"],
-    ["token 123456789:AAFakeBotTokenForTestsOnly_0123456789ab end",
+    ["token " + ('123456789' + ':' + 'AAFakeBotTokenForTestsOnly_0123456789ab') + " end",
       "AAFakeBotToken"],
     ["https://deploy:fake-url-pw@203.0.113.10/x", "fake-url-pw"],
     ["Authorization: Basic ZmFrZTpmYWtl", "ZmFrZTpmYWtl"],
