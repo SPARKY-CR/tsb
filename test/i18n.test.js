@@ -207,18 +207,18 @@ test("language/delete surface: strangers and stale callbacks inert", async () =>
   assert.equal(await store.getLanguage(), "fa");
 });
 
-test("setup page bilingual: fa default, en toggle, errors follow lang", async () => {
+test("setup page bilingual: en default, fa toggle, errors follow lang", async () => {
   const store = new MemoryStore();
   const env = {
     SETUP_CODE: SETUP,
     CRED_KEY,
     WEBHOOK_SECRET: "test-webhook-secret-0123456789abcdef",
   };
-  const fa = await (await handleSetupGet(env, store)).text();
+  const fa = await (await handleSetupGet(env, store, "fa")).text();
   assert.match(fa, /dir="rtl"/);
   assert.match(fa, /کد راه‌اندازی/);
   assert.match(fa, /href="\/setup\?lang=en">English</);
-  const en = await (await handleSetupGet(env, store, "en")).text();
+  const en = await (await handleSetupGet(env, store)).text();
   assert.match(en, /dir="ltr"/);
   assert.match(en, /Setup code/);
   assert.match(en, /Bot token/);

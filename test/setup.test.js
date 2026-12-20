@@ -68,16 +68,21 @@ test("setup page: form before setup, locked page after", async () => {
   const before = await handleSetupGet(env, store);
   const beforeHtml = await before.text();
   assert.equal(before.status, 200);
-  assert.match(beforeHtml, /dir="rtl"/);
-  assert.match(beforeHtml, /کد راه‌اندازی/);
-  assert.match(beforeHtml, /توکن ربات/);
-  assert.match(beforeHtml, /ست کن/);
+  assert.match(beforeHtml, /<html lang="en" dir="ltr">/);
+  assert.match(beforeHtml, /Setup code/);
+  assert.match(beforeHtml, /Bot token/);
+  assert.match(beforeHtml, /Set it up/);
+  assert.match(beforeHtml, /href="\/setup\?lang=fa">فارسی</);
   assert.ok(!beforeHtml.includes(SETUP));
+
+  const faHtml = await (await handleSetupGet(env, store, "fa")).text();
+  assert.match(faHtml, /<html lang="fa" dir="rtl">/);
+  assert.match(faHtml, /کد راه‌اندازی/);
 
   await store.kvSet(SETUP_DONE_KEY, "1");
   const after = await handleSetupGet(env, store);
   const afterHtml = await after.text();
-  assert.match(afterHtml, /راه‌اندازی قبلاً انجام شده و قفل است/);
+  assert.match(afterHtml, /Setup was already done and is locked/);
   assert.ok(!afterHtml.includes("<form"));
   assert.equal(await isSetupAvailable(env, store), false);
 });
@@ -146,7 +151,7 @@ test("setup: invalid token rejected by getMe, nothing stored", async () => {
   );
   assert.equal(res.status, 400);
   const html = await res.text();
-  assert.match(html, /تلگرام این توکن را قبول نکرد/);
+  assert.match(html, /Telegram did not accept that token/);
   assert.ok(!html.includes(TOKEN));
   assert.equal(await store.kvGet(BOT_TOKEN_ENC_KEY), null);
   assert.equal(await store.kvGet(SETUP_DONE_KEY), null);
@@ -202,7 +207,7 @@ test("setup: valid token stored encrypted, webhook set with secret, then locked"
     { env, store, fetchImpl: tg.fetchImpl },
   );
   assert.equal(again.status, 409);
-  assert.match(await again.text(), /قفل است/);
+  assert.match(await again.text(), /is locked/);
 });
 
 test("setup: webhook failure keeps setup open, retry succeeds", async () => {
@@ -370,7 +375,7 @@ test("worker: health and setup flow end to end", async () => {
       { ok: true, bot_token_set: true, setup_available: false });
 
     const locked = await worker.fetch(new Request(`${ORIGIN}/setup`), env);
-    assert.match(await locked.text(), /قفل است/);
+    assert.match(await locked.text(), /is locked/);
   } finally {
     globalThis.fetch = realFetch;
   }
@@ -413,7 +418,7 @@ test("attack regressions: token pinned on retry, cross-site post, claim gate", a
                              "sec-fetch-site": "cross-site" } }),
     { env, store: store2, fetchImpl: working.fetchImpl });
   assert.equal(cross.status, 403);
-  assert.match(await cross.text(), /از جای دیگری/);
+  assert.match(await cross.text(), /came from somewhere else/);
   assert.equal(store2.kv.size, 0);
 
   // Chunked oversized body hits the streaming cap, not just the
@@ -473,7 +478,7 @@ test("setup guard: benign phone-browser headers reach the code check", async () 
       postRequest({ code: "wrong-code", token: TOKEN }, { headers }),
       { env: makeEnv(), store, fetchImpl: tg.fetchImpl });
     assert.equal(res.status, 403, JSON.stringify(headers));
-    assert.match(await res.text(), /کد راه‌اندازی درست نیست/,
+    assert.match(await res.text(), /The setup code is not correct/,
                  JSON.stringify(headers));
     assert.equal(await store.kvGet(BOT_TOKEN_ENC_KEY), null);
     assert.equal(tg.calls.length, 0);

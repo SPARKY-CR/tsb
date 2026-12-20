@@ -13,7 +13,7 @@
 import { decryptJson, encryptJson, escapeHtml, timingSafeEqual } from "./security.js";
 import { TelegramClient } from "./telegram.js";
 import { botCommands } from "./commands.js";
-import { normalizeLang, t } from "./i18n.js";
+import { t } from "./i18n.js";
 
 export const BOT_TOKEN_ENC_KEY = "bot_token_enc";
 export const SETUP_DONE_KEY = "setup_done";
@@ -21,6 +21,13 @@ export const SETUP_DONE_KEY = "setup_done";
 const MAX_BODY_BYTES = 4096;
 const TOKEN_RE = /^\d{5,}:[A-Za-z0-9_-]{30,}$/;
 const USERNAME_RE = /^[A-Za-z0-9_]{5,32}$/;
+
+// Setup page defaults to English (matching the install page);
+// Persian is opt-in via ?lang=fa or the toggle. This is separate
+// from the bot's own default language.
+export function normalizeSetupLang(value) {
+  return value === "fa" ? "fa" : "en";
+}
 
 // Brute-force budget. Per-IP failures block that IP for a while; a
 // global burst adds a short cooldown for everyone. Neither is
@@ -98,8 +105,8 @@ function chatHeader(lang) {
 </header>`;
 }
 
-function page(bodyHtml, status = 200, lang = "fa") {
-  lang = normalizeLang(lang);
+function page(bodyHtml, status = 200, lang = "en") {
+  lang = normalizeSetupLang(lang);
   const html = `<!doctype html>
 <html lang="${lang}" dir="${lang === "fa" ? "rtl" : "ltr"}">
 <head>
@@ -156,8 +163,8 @@ function page(bodyHtml, status = 200, lang = "fa") {
   return new Response(html, { status, headers: PAGE_HEADERS });
 }
 
-function formPage(error = null, status = 200, lang = "fa") {
-  lang = normalizeLang(lang);
+function formPage(error = null, status = 200, lang = "en") {
+  lang = normalizeSetupLang(lang);
   return page(`
 <div class="bubble">
 <h1>${t(lang, "setup_title")}</h1>
@@ -177,8 +184,8 @@ ${error ? `<div class="bubble error">${escapeHtml(error)}</div>` : ""}
 </div>`, status, lang);
 }
 
-function lockedPage(status = 200, lang = "fa") {
-  lang = normalizeLang(lang);
+function lockedPage(status = 200, lang = "en") {
+  lang = normalizeSetupLang(lang);
   return page(`
 <div class="bubble">
 <h1>${t(lang, "setup_title")}</h1>
@@ -186,7 +193,7 @@ function lockedPage(status = 200, lang = "fa") {
 </div>`, status, lang);
 }
 
-export async function handleSetupGet(env, store, lang = "fa") {
+export async function handleSetupGet(env, store, lang = "en") {
   if (!configOk(env)) return new Response("misconfigured", { status: 503 });
   return (await isSetupAvailable(env, store))
     ? formPage(null, 200, lang)
@@ -268,27 +275,27 @@ async function readBodyCapped(request, maxBytes) {
  * Callers must serialize POSTs (the Durable Object does) so the
  * rate-limit counters and the one-time lock cannot race.
  */
-export function setupBusyResponse(lang = "fa") {
+export function setupBusyResponse(lang = "en") {
   return formPage(t(lang, "setup_busy"), 429, lang);
 }
 
 /** Parses/validates the form body. Returns {code, token, lang} or
- * {error}. Language rides in a hidden form field (fa default). */
+ * {error}. Language rides in a hidden form field (en default). */
 export async function parseSetupForm(request) {
   const contentType = request.headers.get("content-type") ?? "";
   if (!contentType.startsWith("application/x-www-form-urlencoded")) {
-    return { error: formPage(t("fa", "setup_bad_request"), 400, "fa") };
+    return { error: formPage(t("en", "setup_bad_request"), 400, "en") };
   }
   const declared = Number(request.headers.get("content-length") ?? 0);
   if (declared > MAX_BODY_BYTES) {
-    return { error: formPage(t("fa", "setup_too_big"), 413, "fa") };
+    return { error: formPage(t("en", "setup_too_big"), 413, "en") };
   }
   const raw = await readBodyCapped(request, MAX_BODY_BYTES);
   if (raw === null) {
-    return { error: formPage(t("fa", "setup_too_big"), 413, "fa") };
+    return { error: formPage(t("en", "setup_too_big"), 413, "en") };
   }
   const fields = new URLSearchParams(raw);
-  const lang = normalizeLang(fields.get("lang"));
+  const lang = normalizeSetupLang(fields.get("lang"));
   const code = (fields.get("code") ?? "").trim();
   const token = cleanToken(fields.get("token") ?? "");
   if (!code || code.length > 200 || !token || token.length > 200) {
@@ -303,7 +310,7 @@ export async function handleSetupPost(request, { env, store, fetchImpl, now = Da
     parsed = await parseSetupForm(request);
     if (parsed.error) return parsed.error;
   }
-  const lang = normalizeLang(parsed.lang);
+  const lang = normalizeSetupLang(parsed.lang);
   if (!(await isSetupAvailable(env, store))) return lockedPage(409, lang);
 
   // The setup code + rate limiting are the real protection; this
