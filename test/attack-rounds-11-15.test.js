@@ -667,7 +667,7 @@ test("R15: fa/en key and placeholder parity; no English-led Persian lines", () =
   }
   for (const lang of ["fa", "en"]) {
     const commands = botCommands(lang);
-    assert.equal(commands.length, 54);
+    assert.equal(commands.length, 55);
     for (const c of commands) {
       assert.ok(c.description.length > 0 && c.description.length <= 256,
         `${lang} ${c.command} description length`);

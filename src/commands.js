@@ -3,7 +3,7 @@
 // the server dashboard carry no buttons; these commands replace the
 // old button rows. Buttons remain only for real choices.
 
-export const COMMANDS_VERSION = "2026-12-20-2";
+export const COMMANDS_VERSION = "2026-12-20-3";
 
 export const BOT_COMMAND_NAMES = [
   "start", "menu", "servers", "info", "addserver", "status", "memory",
@@ -14,7 +14,7 @@ export const BOT_COMMAND_NAMES = [
   "snippets", "snippet", "snip", "history", "security", "follow",
   "stopfollow", "tag", "transcript", "startup", "env",
   "tmux", "download", "upload", "edit", "alerts", "all", "group",
-  "genkey", "backup", "restore", "schedule",
+  "genkey", "backup", "restore", "importsv", "schedule",
   "deleteserver", "settings", "language", "help", "cancel",
 ];
 
@@ -68,6 +68,7 @@ const DESCRIPTIONS = {
     genkey: "ساخت و نصب کلید تازه",
     backup: "پشتیبان رمزدار از همه‌چیز",
     restore: "بازیابی از فایل پشتیبان",
+    importsv: "واردکردن سرورها از برنامهٔ sv",
     schedule: "دستورهای زمان‌بندی‌شده",
     deleteserver: "حذف سرور انتخاب‌شده",
     settings: "شخصی‌سازی کارت خروجی",
@@ -124,6 +125,7 @@ const DESCRIPTIONS = {
     genkey: "Generate and install a new key",
     backup: "Encrypted backup of everything",
     restore: "Restore from a backup file",
+    importsv: "Import servers from sv",
     schedule: "Scheduled commands",
     deleteserver: "Delete the selected server",
     settings: "Output card settings",

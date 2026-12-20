@@ -66,6 +66,10 @@ import {
   resolveRemotePath, runCapped, safeFilename, sha256Hex,
   tehranStamp, validateBackupPayload,
 } from "./medium.js";
+import {
+  buildSvPayload, bundleParts, classifySvBytes, openSvSealed,
+  parseSvExport, parseSvHosts, parseTarGz, parseZip,
+} from "./svimport.js";
 
 const CHUNK = 3200;
 const KI_TIMEOUT_MS = 120000;
@@ -5202,6 +5206,105 @@ export function createBot({
     ].join(" "));
   }
 
+
+  // ---- sv import
+  // Turns an sv file (.svbak / vault.enc / sv_hosts / export /
+  // tar.gz / zip bundle) into a restore payload and merges it with
+  // the same applyRestore path as the bot's own backup: duplicates
+  // are skipped, nothing current is deleted, and a null host-key
+  // pin is trusted on first connect. Secrets ride in-memory holds
+  // only; file and password messages are deleted like restore's.
+
+  async function importSvPlan(chatId, serverId, {
+    hosts, keys = new Map(), vault = new Map(), vaultSkipped = false,
+  }) {
+    const { payload, skippedNoCred, skippedInvalid } =
+      buildSvPayload({ hosts, keys, vault });
+    const clean = validateBackupPayload(payload);
+    const lines = [
+      T("importsv_summary", clean?.servers.length ?? 0,
+        skippedNoCred, skippedInvalid),
+      ...(vaultSkipped ? [T("importsv_vault_skipped")] : []),
+      ...(skippedNoCred ? [T("importsv_no_cred_note")] : []),
+    ];
+    if (!clean || !clean.servers.length) {
+      const server = serverId ? await store.getServer(serverId) : null;
+      await store.setState(server
+        ? { step: "ready", serverId: server.id } : null);
+      await editOrSend(chatId, await trackedCard(chatId),
+        [...lines, T("importsv_none")].join("\n"), null);
+      return;
+    }
+    lines.push(T("importsv_summary_note"));
+    await askConfirm(chatId, await trackedCard(chatId), {
+      step: "importsv_confirm", serverId: serverId ?? null,
+      hold: { payload: clean },
+      html: lines.join("\n"),
+      yesText: T("btn_importsv_confirm"),
+    });
+  }
+
+  /** Bundle parts {hostsText, vaultBytes, keys, vaultEntries,
+   * vaultSkipped} -> next step: vault password, hosts file, or the
+   * summary. A password already tried on the outer .svbak is tried
+   * on the inner vault first. */
+  async function importSvBundle(chatId, serverId, parts,
+      passwordTried = null) {
+    if (parts.vaultBytes && !parts.vaultEntries) {
+      if (passwordTried) {
+        const opened = await openSvSealed(parts.vaultBytes, passwordTried);
+        if (opened?.kind === "vault") {
+          parts = { ...parts, vaultBytes: null,
+            vaultEntries: opened.entries };
+        }
+      }
+      if (parts.vaultBytes) {
+        const nonce = holdPut({ parts });
+        await store.setState({
+          step: "importsv_vault_pw", serverId: serverId ?? null,
+          nonce, attempts: 0, ts: Date.now(),
+        });
+        await ask(chatId, null, T("importsv_ask_vault_password"));
+        return;
+      }
+    }
+    const hosts = parts.hostsText ? parseSvHosts(parts.hostsText) : [];
+    if (!hosts.length) {
+      const nonce = holdPut({
+        keys: parts.keys ?? new Map(),
+        vaultEntries: parts.vaultEntries ?? new Map(),
+        vaultSkipped: Boolean(parts.vaultSkipped),
+      });
+      await store.setState({
+        step: "importsv_hosts_file", serverId: serverId ?? null,
+        nonce, ts: Date.now(),
+      });
+      await ask(chatId, null, parts.hostsText
+        ? `${T("importsv_bad_file")}\n${T("importsv_ask_hosts_file")}`
+        : T("importsv_ask_hosts_file"));
+      return;
+    }
+    await importSvPlan(chatId, serverId, {
+      hosts,
+      keys: parts.keys ?? new Map(),
+      vault: parts.vaultEntries ?? new Map(),
+      vaultSkipped: Boolean(parts.vaultSkipped),
+    });
+  }
+
+  async function importSvArchive(chatId, serverId, bytes, kind,
+      passwordTried = null) {
+    const files = kind === "zip"
+      ? await parseZip(bytes) : await parseTarGz(bytes);
+    if (!files) return false;
+    const parts = bundleParts(files);
+    if (!parts.hostsText && !parts.vaultBytes && !parts.keys.size) {
+      return false;
+    }
+    await importSvBundle(chatId, serverId, parts, passwordTried);
+    return true;
+  }
+
   // ---- schedules
 
   async function showSchedules(chatId, server, note = "",
@@ -5664,6 +5767,15 @@ export function createBot({
       await ask(chatId, null, T("restore_ask_file"));
       return;
     }
+    if (name === "importsv") {
+      await store.setState({
+        step: "importsv_file",
+        serverId: state?.step === "ready" ? state.serverId : null,
+        ts: Date.now(),
+      });
+      await ask(chatId, null, T("importsv_ask_file"));
+      return;
+    }
     // Server-scoped commands act on the currently selected server.
     const server = state?.serverId ? await store.getServer(state.serverId) : null;
     if (!server) {
@@ -5905,6 +6017,8 @@ export function createBot({
         genkey_use: ["confirmok", "confirmcancel", "cancel", "lang"],
         restore_confirm: ["restore_replace", "restore_merge",
           "confirmcancel", "cancel", "lang"],
+        importsv_confirm: ["confirmok", "confirmcancel",
+          "cancel", "lang"],
       }[state.step] ?? ["cancel", "lang"];
       if (!allowed.includes(cb.action)) return;
     }
@@ -6323,6 +6437,7 @@ export function createBot({
         const confirmSteps = [
           "mux_kill", "upload_overwrite", "edit_write",
           "genkey_install", "genkey_use", "restore_confirm",
+          "importsv_confirm",
         ];
         if (!confirmSteps.includes(state?.step) ||
             state.nonce !== cb.id) return;
@@ -6348,13 +6463,20 @@ export function createBot({
           await editOrSend(chatId, messageId,
             state.step === "restore_confirm"
               ? T("restore_expired")
-              : state.step === "edit_write"
-                ? T("edit_expired") : T("upload_expired"), null);
+              : state.step === "importsv_confirm"
+                ? T("importsv_expired")
+                : state.step === "edit_write"
+                  ? T("edit_expired") : T("upload_expired"), null);
           return;
         }
         if (state.step === "restore_confirm") {
           await applyRestore(chatId, hold.payload,
             cb.action === "restore_replace" ? "replace" : "merge",
+            messageId, state.serverId ?? null);
+          return;
+        }
+        if (state.step === "importsv_confirm") {
+          await applyRestore(chatId, hold.payload, "merge",
             messageId, state.serverId ?? null);
           return;
         }
@@ -6430,7 +6552,7 @@ export function createBot({
     "history", "security", "follow", "stopfollow", "tag",
     "transcript", "startup", "env",
     "tmux", "download", "upload", "edit", "alerts", "all", "group",
-    "genkey", "backup", "restore", "schedule",
+    "genkey", "backup", "restore", "importsv", "schedule",
   ]);
   const SWITCH_CALLBACKS = new Set([
     "sesspick", "sessclose", "srv", "dangerok", "delok", "hkok",
@@ -6745,7 +6867,8 @@ export function createBot({
       // A secret sent after its step expired must still be deleted,
       // never left in chat and never executed as a command.
       if (["password", "key", "passphrase", "sudo_password",
-           "backup_pw", "backup_pw2", "restore_pw"].includes(expiredStep) &&
+           "backup_pw", "backup_pw2", "restore_pw",
+           "importsv_pw", "importsv_vault_pw"].includes(expiredStep) &&
           (message.text || message.document)) {
         await deleteUserMessage(chatId, message.message_id);
         await showMenu(chatId, null, T("wizard_secret_expired"));
@@ -6764,7 +6887,8 @@ export function createBot({
         await showMenu(chatId, null, T("flow_expired"));
         return;
       }
-      if (["edit_wait", "upload_wait", "restore_file"].includes(expiredStep) &&
+      if (["edit_wait", "upload_wait", "restore_file",
+           "importsv_file", "importsv_hosts_file"].includes(expiredStep) &&
           (message.text || message.document)) {
         if (message.document) {
           await deleteUserMessage(chatId, message.message_id);
@@ -6776,6 +6900,81 @@ export function createBot({
     const text = (message.text ?? "").trim();
 
     if (message.document && state?.step !== "key") {
+      if (state?.step === "importsv_file" ||
+          state?.step === "importsv_hosts_file") {
+        await deleteUserMessage(chatId, message.message_id);
+        const bytes = await tg.downloadFileBytes(
+          message.document.file_id, MAX_BACKUP_BYTES);
+        const kind = bytes ? classifySvBytes(bytes) : null;
+        if (state.step === "importsv_file") {
+          if (kind === "sealed") {
+            const nonce = holdPut({ bytes });
+            await store.setState({
+              step: "importsv_pw", serverId: state.serverId ?? null,
+              nonce, attempts: 0, ts: Date.now(),
+            });
+            await ask(chatId, null, T("importsv_ask_password"));
+            return;
+          }
+          if (kind === "targz" || kind === "zip") {
+            if (await importSvArchive(
+                chatId, state.serverId ?? null, bytes, kind)) return;
+          } else if (kind === "hosts" || kind === "export") {
+            const text = new TextDecoder().decode(bytes);
+            const hosts = kind === "hosts"
+              ? parseSvHosts(text) : parseSvExport(text);
+            if (hosts?.length) {
+              await importSvPlan(chatId, state.serverId ?? null,
+                { hosts });
+              return;
+            }
+          }
+          await ask(chatId, null, T("importsv_bad_file"));
+          return;
+        }
+        // importsv_hosts_file: vault entries / keys are held; this
+        // file supplies the server list they belong to.
+        const hold = holdGet(state.nonce);
+        if (!hold) {
+          await store.setState(null);
+          await editOrSend(chatId, await trackedCard(chatId),
+            T("importsv_expired"), null);
+          return;
+        }
+        if (kind === "hosts" || kind === "export") {
+          const text = new TextDecoder().decode(bytes);
+          const hosts = kind === "hosts"
+            ? parseSvHosts(text) : parseSvExport(text);
+          if (hosts?.length) {
+            holdDrop(state.nonce);
+            await importSvPlan(chatId, state.serverId ?? null, {
+              hosts, keys: hold.keys ?? new Map(),
+              vault: hold.vaultEntries ?? new Map(),
+              vaultSkipped: Boolean(hold.vaultSkipped),
+            });
+            return;
+          }
+        } else if (kind === "targz" || kind === "zip") {
+          const files = kind === "zip"
+            ? await parseZip(bytes) : await parseTarGz(bytes);
+          if (files) {
+            const parts = bundleParts(files);
+            holdDrop(state.nonce);
+            await importSvBundle(chatId, state.serverId ?? null, {
+              hostsText: parts.hostsText,
+              vaultBytes: hold.vaultEntries?.size
+                ? null : parts.vaultBytes,
+              keys: new Map([...(hold.keys ?? []), ...parts.keys]),
+              vaultEntries: hold.vaultEntries ?? new Map(),
+              vaultSkipped: Boolean(hold.vaultSkipped),
+            });
+            return;
+          }
+        }
+        await ask(chatId, null,
+          `${T("importsv_bad_file")}\n${T("importsv_ask_hosts_file")}`);
+        return;
+      }
       if (state?.step === "restore_file") {
         await deleteUserMessage(chatId, message.message_id);
         const bytes = await tg.downloadFileBytes(
@@ -6848,6 +7047,8 @@ export function createBot({
     const secretSteps = ["password", "key", "passphrase", "sudo_password"];
     if (message.text && looksLikeSecret(message.text) &&
         !secretSteps.includes(state?.step) &&
+        !["restore_pw", "importsv_pw", "importsv_vault_pw"]
+          .includes(state?.step) &&
         state?.step !== "edit_wait") {
       await deleteUserMessage(chatId, message.message_id);
       await editOrSend(chatId, null, T("stray_secret"), null);
@@ -6856,7 +7057,7 @@ export function createBot({
 
     if (state && ["danger_confirm", "hostkey_confirm", "del_confirm",
         "mux_kill", "upload_overwrite", "edit_write", "genkey_install",
-        "genkey_use", "restore_confirm"]
+        "genkey_use", "restore_confirm", "importsv_confirm"]
         .includes(state.step) && message.text) {
       if (state.nonce) holdDrop(state.nonce);
       if (state.confirmMessageId) {
@@ -6992,6 +7193,101 @@ export function createBot({
       return;
     }
 
+
+    if ((state?.step === "importsv_pw" ||
+         state?.step === "importsv_vault_pw") && message.text) {
+      const deleted = await deleteUserMessage(chatId, message.message_id);
+      if (!deleted) {
+        await tg.sendRich(chatId, T("secret_not_deleted"), null, rtlOpts());
+      }
+      const hold = holdGet(state.nonce);
+      if (!hold) {
+        await store.setState(null);
+        await editOrSend(chatId, await trackedCard(chatId),
+          T("importsv_expired"), null);
+        return;
+      }
+      if (state.step === "importsv_vault_pw") {
+        const parts = hold.parts;
+        if (message.text.trim() === "-") {
+          holdDrop(state.nonce);
+          await importSvBundle(chatId, state.serverId ?? null,
+            { ...parts, vaultBytes: null, vaultSkipped: true });
+          return;
+        }
+        const opened = await openSvSealed(parts.vaultBytes, message.text);
+        if (opened?.kind === "vault") {
+          holdDrop(state.nonce);
+          await importSvBundle(chatId, state.serverId ?? null, {
+            ...parts, vaultBytes: null, vaultEntries: opened.entries,
+          });
+          return;
+        }
+        state.attempts = (state.attempts ?? 0) + 1;
+        if (state.attempts >= 3) {
+          // Keys can still import; password servers are counted
+          // in the summary and the owner can cancel there.
+          holdDrop(state.nonce);
+          await importSvBundle(chatId, state.serverId ?? null,
+            { ...parts, vaultBytes: null, vaultSkipped: true });
+          return;
+        }
+        state.ts = Date.now();
+        await store.setState(state);
+        await ask(chatId, null, T("importsv_wrong_vault_password"));
+        return;
+      }
+      const opened = await openSvSealed(hold.bytes, message.text);
+      if (!opened) {
+        state.attempts = (state.attempts ?? 0) + 1;
+        if (state.attempts >= 3) {
+          holdDrop(state.nonce);
+          await store.setState(state.serverId
+            ? { step: "ready", serverId: state.serverId } : null);
+          await editOrSend(chatId, await trackedCard(chatId),
+            T("importsv_too_many"), null);
+          return;
+        }
+        state.ts = Date.now();
+        await store.setState(state);
+        await ask(chatId, null, T("importsv_wrong_password"));
+        return;
+      }
+      holdDrop(state.nonce);
+      if (opened.kind === "vault") {
+        const nonce = holdPut({
+          keys: new Map(), vaultEntries: opened.entries,
+          vaultSkipped: false,
+        });
+        await store.setState({
+          step: "importsv_hosts_file", serverId: state.serverId ?? null,
+          nonce, ts: Date.now(),
+        });
+        await ask(chatId, null, T("importsv_ask_hosts_file"));
+        return;
+      }
+      if (!(await importSvArchive(chatId, state.serverId ?? null,
+          opened.bytes, "targz", message.text))) {
+        const server = state.serverId
+          ? await store.getServer(state.serverId) : null;
+        await store.setState(server
+          ? { step: "ready", serverId: server.id } : null);
+        await editOrSend(chatId, await trackedCard(chatId),
+          T("importsv_bad_file"), null);
+      }
+      return;
+    }
+
+    if (state?.step === "importsv_file" && message.text) {
+      await ask(chatId, null, T("importsv_ask_file"));
+      return;
+    }
+
+    if (state?.step === "importsv_hosts_file" && message.text) {
+      await ask(chatId, null, T("importsv_ask_hosts_file"));
+      return;
+    }
+
     if (state?.step === "edit_wait" && message.text) {
       const server = await store.getServer(state.serverId);
       await deleteUserMessage(chatId, message.message_id);
@@ -7021,7 +7317,7 @@ export function createBot({
 
     if (state && !["ready", "hostkey_confirm", "del_confirm", "danger_confirm",
         "mux_kill", "upload_overwrite", "edit_write", "genkey_install",
-        "genkey_use", "restore_confirm"]
+        "genkey_use", "restore_confirm", "importsv_confirm"]
         .includes(state.step)) {
       if (state.step === "passphrase" && text === "-") {
         await deleteUserMessage(chatId, message.message_id);

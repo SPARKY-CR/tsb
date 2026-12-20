@@ -1,5 +1,7 @@
 # Telegram SSH bot (tsb)
 
+<p align="center"><img src="assets/telegram/logo.svg" alt="tsb logo" width="128" height="128"></p>
+
 > This project was built entirely with AI.
 
 <p align="center"><a href="docs/install/index.html">Easy-install page</a></p>
@@ -116,6 +118,8 @@ settings changes). Your server, your responsibility.
   credentials, snippets, settings, schedules) exported as one
   password-encrypted file; restore can replace or merge. No secret
   is ever plaintext in the backup file.
+- **Import from sv** `/importsv`: bring your servers in from the
+  sv Termux SSH manager backup or export file.
 - **Jump host**: one bastion per server. The bot opens a
   `direct-tcpip` channel through the jump host and speaks SSH to
   the target itself, so target credentials never reach the bastion.

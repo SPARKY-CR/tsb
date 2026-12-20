@@ -79,6 +79,7 @@ test("fixed command list is exact with Persian descriptions", () => {
     { command: "genkey", description: "ساخت و نصب کلید تازه" },
     { command: "backup", description: "پشتیبان رمزدار از همه‌چیز" },
     { command: "restore", description: "بازیابی از فایل پشتیبان" },
+    { command: "importsv", description: "واردکردن سرورها از برنامهٔ sv" },
     { command: "schedule", description: "دستورهای زمان‌بندی‌شده" },
     { command: "deleteserver", description: "حذف سرور انتخاب‌شده" },
     { command: "settings", description: "شخصی‌سازی کارت خروجی" },
