@@ -47,6 +47,92 @@ export function sliceCaptionHtml(html, limit = 1024) {
   return cut + suffix;
 }
 
+// Rich-message method aligned with DarknessShade/TeleRich (MIT,
+// github.com/DarknessShade/TeleRich, main @ 37c9ef5, src/Renderer.tsx
+// + src/App.tsx): first-strong-character RTL detection, and typed
+// newlines in HTML become <br> (blank line = one extra <br>) while
+// <pre>/raw content and structural gaps (lists, tables) stay untouched,
+// because HTML otherwise collapses raw newlines into one space.
+const RTL_CHAR = /[\u0591-\u07FF\u200F\u202B\u202E\uFB1D-\uFDFD\uFE70-\uFEFC]/;
+const LTR_CHAR = /[A-Za-z\u00C0-\u02FF\u0370-\u04FF]/;
+export function detectRtl(source) {
+  const text = String(source ?? "")
+    .replace(/<[^>]*>/g, " ").replace(/&[a-zA-Z#0-9]+;/g, " ");
+  for (const ch of text) {
+    if (RTL_CHAR.test(ch)) return true;
+    if (LTR_CHAR.test(ch)) return false;
+  }
+  return false;
+}
+
+const BLOCK_TAGS = new Set(["p", "div", "h1", "h2", "h3", "h4", "h5",
+  "h6", "ul", "ol", "li", "table", "caption", "thead", "tbody", "tfoot",
+  "tr", "td", "th", "blockquote", "aside", "details", "summary", "hr",
+  "pre", "figure", "figcaption", "footer", "br", "tg-button-row",
+  "tg-collage", "tg-slideshow", "tg-map", "tg-math-block", "tg-thinking"]);
+const RAW_TAGS = new Set(["pre", "tg-math", "tg-math-block", "script",
+  "style", "textarea"]);
+const STRUCTURAL_TAGS = new Set(["ul", "ol", "table", "thead", "tbody",
+  "tfoot", "tr", "tg-button-row", "tg-collage", "tg-slideshow"]);
+export function htmlLineBreaks(source) {
+  const parts = String(source ?? "").replace(/\r\n?/g, "\n")
+    .split(/(<!--[\s\S]*?-->|<\/?[a-zA-Z][^>]*>)/);
+  const tagInfo = (part) => {
+    const m = part && /^<(\/?)([a-zA-Z][\w:-]*)/.exec(part);
+    return m ? { closing: !!m[1], name: m[2].toLowerCase(),
+      selfClosing: /\/>$/.test(part) } : null;
+  };
+  const isBoundary = (part) => {
+    if (part === undefined) return true;
+    const t = tagInfo(part);
+    return !!t && BLOCK_TAGS.has(t.name);
+  };
+  const stack = [];
+  let raw = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (i % 2 === 1) {
+      const t = tagInfo(part);
+      if (!t || t.selfClosing) continue;
+      if (t.closing) {
+        const at = stack.lastIndexOf(t.name);
+        if (at >= 0) stack.length = at;
+        if (RAW_TAGS.has(t.name) && raw > 0) raw--;
+      } else if (!["br", "hr", "img", "input"].includes(t.name)) {
+        stack.push(t.name);
+        if (RAW_TAGS.has(t.name)) raw++;
+      }
+      continue;
+    }
+    if (raw > 0 || !part.includes("\n")) continue;
+    const top = stack[stack.length - 1];
+    if (top && STRUCTURAL_TAGS.has(top)) continue;
+    let text = part;
+    const before = isBoundary(parts[i - 1]);
+    const after = isBoundary(parts[i + 1]);
+    if (before && after && !text.trim()) {
+      text = text.replace(/^[ \t]*\n/, "");
+    } else {
+      if (before) text = text.replace(/^[ \t]*\n/, "");
+      if (after) text = text.replace(/\n[ \t]*$/, "");
+    }
+    parts[i] = text.replace(/[ \t]*\n/g, "<br>");
+  }
+  return parts.join("");
+}
+
+export const RICH_MAX_CHARS = 32768;
+
+/** InputRichMessage the TeleRich way: html with real line breaks,
+ * explicit boolean is_rtl (caller override, else auto-detected),
+ * refused locally when empty/over Telegram's 32768-char limit
+ * instead of a silent API rejection. Returns null when refused. */
+export function richMessage(html, opts = {}) {
+  const body = htmlLineBreaks(html);
+  if (!body.trim() || body.length > RICH_MAX_CHARS) return null;
+  return { html: body, is_rtl: opts.rtl ?? detectRtl(body) };
+}
+
 function inlineKeyboard(keyboard) {
   if (!keyboard) return undefined;
   return {
@@ -193,9 +279,11 @@ export class TelegramClient {
   // Returns the sent message object (with message_id) or null, so a
   // progress message can later edit itself into the final result.
   sendRich(chatId, html, keyboard, opts = {}) {
+    const rich = richMessage(html, opts);
+    if (!rich) { this.lastError = "rich_refused"; return null; }
     return this.callResult("sendRichMessage", {
       chat_id: chatId,
-      rich_message: { html, is_rtl: opts.rtl !== false },
+      rich_message: rich,
       reply_markup: inlineKeyboard(keyboard),
     });
   }
@@ -269,10 +357,12 @@ export class TelegramClient {
   }
 
   editRich(chatId, messageId, html, keyboard, opts = {}) {
+    const rich = richMessage(html, opts);
+    if (!rich) { this.lastError = "rich_refused"; return false; }
     return this.call("editMessageText", {
       chat_id: chatId,
       message_id: messageId,
-      rich_message: { html, is_rtl: opts.rtl !== false },
+      rich_message: rich,
       reply_markup: inlineKeyboard(keyboard),
     });
   }
