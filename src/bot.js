@@ -68,6 +68,7 @@ import {
 } from "./medium.js";
 import {
   buildSvPayload, bundleParts, classifySvBytes, openSvSealed,
+  openSvSealedTolerant,
   parseSvExport, parseSvHosts, parseTarGz, parseZip,
 } from "./svimport.js";
 
@@ -5252,7 +5253,8 @@ export function createBot({
       passwordTried = null) {
     if (parts.vaultBytes && !parts.vaultEntries) {
       if (passwordTried) {
-        const opened = await openSvSealed(parts.vaultBytes, passwordTried);
+        const opened = (await openSvSealedTolerant(
+          parts.vaultBytes, passwordTried)).result;
         if (opened?.kind === "vault") {
           parts = { ...parts, vaultBytes: null,
             vaultEntries: opened.entries };
@@ -7215,7 +7217,8 @@ export function createBot({
             { ...parts, vaultBytes: null, vaultSkipped: true });
           return;
         }
-        const opened = await openSvSealed(parts.vaultBytes, message.text);
+        const opened = (await openSvSealedTolerant(
+          parts.vaultBytes, message.text)).result;
         if (opened?.kind === "vault") {
           holdDrop(state.nonce);
           await importSvBundle(chatId, state.serverId ?? null, {
@@ -7237,7 +7240,16 @@ export function createBot({
         await ask(chatId, null, T("importsv_wrong_vault_password"));
         return;
       }
-      const opened = await openSvSealed(hold.bytes, message.text);
+      const attempt = await openSvSealedTolerant(hold.bytes, message.text);
+      const opened = attempt.ok ? attempt.result : null;
+      if (!opened && attempt.reason !== "wrong-password") {
+        holdDrop(state.nonce);
+        await store.setState(state.serverId
+          ? { step: "ready", serverId: state.serverId } : null);
+        await editOrSend(chatId, await trackedCard(chatId),
+          T("importsv_bad_format"), null);
+        return;
+      }
       if (!opened) {
         state.attempts = (state.attempts ?? 0) + 1;
         if (state.attempts >= 3) {

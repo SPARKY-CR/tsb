@@ -339,43 +339,58 @@ const isGzip = (bytes) =>
  * error, like decryptBackup). The v2 HMAC is verified before any
  * decryption. */
 export async function openSvSealed(bytes, password) {
+  const detailed = await openSvSealedDetailed(bytes, password);
+  return detailed.ok ? detailed.result : null;
+}
+
+/** Like openSvSealed, but says WHY it failed so the bot never
+ * calls a format problem a wrong password:
+ * { ok:true, result } | { ok:false, reason:
+ *   "wrong-password" | "bad-format" | "too-large" |
+ *   "iterations" } */
+export async function openSvSealedDetailed(bytes, password) {
+  const fail = (reason) => ({ ok: false, reason });
+  const pass = (result) => ({ ok: true, result });
   try {
     if (!(bytes instanceof Uint8Array) || !bytes.length ||
-        bytes.length > 8 * 1024 * 1024 ||
         typeof password !== "string" || !password) {
-      return null;
+      return fail("bad-format");
     }
+    if (bytes.length > 8 * 1024 * 1024) return fail("too-large");
     const head = decodeText(bytes.slice(0, 8));
     if (head === "Salted__") {
       // Legacy: v1 vault or legacy .svbak, same openssl envelope.
-      if (bytes.length < 32) return null;
+      if (bytes.length < 32) return fail("bad-format");
       const plain = await aesCbcDecrypt(
         password, bytes.slice(8, 16), SV_V1_ITERATIONS, bytes.slice(16));
-      if (!plain) return null;
-      if (isGzip(plain)) return { kind: "tar", bytes: plain };
+      if (!plain) return fail("wrong-password");
+      if (isGzip(plain)) return pass({ kind: "tar", bytes: plain });
       const text = decodeText(plain);
-      if (text === null || !text.startsWith("SVVAULT1\n")) return null;
+      if (text === null || !text.startsWith("SVVAULT1\n")) {
+        return fail("wrong-password");
+      }
       const entries = parseVaultEntries(text.slice("SVVAULT1\n".length));
-      return entries ? { kind: "vault", entries } : null;
+      return entries ? pass({ kind: "vault", entries })
+        : fail("wrong-password");
     }
     const text = decodeText(bytes);
-    if (text === null) return null;
+    if (text === null) return fail("bad-format");
     const lines = text.replace(/^\uFEFF/, "").split("\n")
       .map((line) => line.replace(/\r$/, "").trim())
       .filter((line) => line !== "");
-    if (lines.length !== 5 || lines[0] !== "SVVAULT2") return null;
+    if (lines.length !== 5 || lines[0] !== "SVVAULT2") {
+      return fail("bad-format");
+    }
     const [, iterText, saltHex, cipherB64, macHex] = lines;
     if (!/^\d+$/.test(iterText) || !/^[0-9a-f]{16}$/.test(saltHex) ||
         !/^[0-9a-f]{64}$/.test(macHex)) {
-      return null;
+      return fail("bad-format");
     }
     const iterations = Number(iterText);
-    if (iterations < SV_MIN_ITERATIONS ||
-        iterations > SV_MAX_ITERATIONS) {
-      return null;
-    }
+    if (iterations < SV_MIN_ITERATIONS) return fail("bad-format");
+    if (iterations > SV_MAX_ITERATIONS) return fail("iterations");
     const cipher = base64ToBytes(cipherB64);
-    if (!cipher) return null;
+    if (!cipher) return fail("bad-format");
     // MAC key: separate PBKDF2 output under a derived salt.
     const macSaltHex = bytesToHex(new Uint8Array(
       await crypto.subtle.digest(
@@ -394,22 +409,40 @@ export async function openSvSealed(bytes, password) {
     for (let i = 0; i < Math.min(mac.length, macHex.length); i++) {
       diff |= mac.charCodeAt(i) ^ macHex.charCodeAt(i);
     }
-    if (diff !== 0) return null;
+    if (diff !== 0) return fail("wrong-password");
     const plain = await aesCbcDecrypt(
       password, hexToBytes(saltHex), iterations, cipher);
-    if (!plain) return null;
+    if (!plain) return fail("wrong-password");
     const plainText = decodeText(plain);
-    if (plainText === null) return null;
+    if (plainText === null) return fail("wrong-password");
     // A .svbak plaintext is base64 of the tar.gz; a vault plaintext
     // is name<TAB>password lines. Base64 that decodes to gzip
     // magic decides, never the filename.
     const tarBytes = base64ToBytes(plainText.trim());
-    if (tarBytes && isGzip(tarBytes)) return { kind: "tar", bytes: tarBytes };
+    if (tarBytes && isGzip(tarBytes)) {
+      return pass({ kind: "tar", bytes: tarBytes });
+    }
     const entries = parseVaultEntries(plainText);
-    return entries ? { kind: "vault", entries } : null;
+    return entries ? pass({ kind: "vault", entries })
+      : fail("wrong-password");
   } catch {
-    return null;
+    return fail("bad-format");
   }
+}
+
+/** Opens with the password as typed, then (only on a wrong-
+ * password result) with surrounding whitespace trimmed: a stray
+ * space from the phone keyboard must not read as a wrong
+ * password. sv itself preserves spaces, so the exact form wins. */
+export async function openSvSealedTolerant(bytes, password) {
+  const first = await openSvSealedDetailed(bytes, password);
+  if (first.ok || first.reason !== "wrong-password" ||
+      typeof password !== "string") {
+    return first;
+  }
+  const trimmed = password.trim();
+  if (!trimmed || trimmed === password) return first;
+  return openSvSealedDetailed(bytes, trimmed);
 }
 
 // ------------------------------------------------------------ archives

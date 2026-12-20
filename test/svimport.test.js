@@ -11,6 +11,7 @@ import { createBot } from "../src/bot.js";
 import { validateBackupPayload } from "../src/medium.js";
 import {
   buildSvPayload, bundleParts, classifySvBytes, openSvSealed,
+  openSvSealedDetailed, openSvSealedTolerant,
   parseSvExport, parseSvHosts, parseTarGz, parseZip,
 } from "../src/svimport.js";
 import {
@@ -515,12 +516,12 @@ test("bot flow: svbak, vault password prompt, confirm, dup merge", async () => {
   await bot.handleUpdate(fileMsg);
   assert.ok(tg.deleted.includes(fileMsg.message.message_id),
     "file message deleted");
-  assert.match(tg.allText(), /رمز این فایل را بفرست/);
+  assert.match(tg.allText(), /رمز پشتیبان را بفرست/);
   const wrong = msg("wrong-pass");
   await bot.handleUpdate(wrong);
   assert.ok(tg.deleted.includes(wrong.message.message_id),
     "password message deleted");
-  assert.match(tg.allText(), /رمز فایل درست نیست/);
+  assert.match(tg.allText(), /رمز پشتیبان درست نیست/);
   await bot.handleUpdate(msg(BACKUP_PW));
   assert.match(tg.allText(), /رمز اصلی فایل رمزها/,
     "inner vault has a different password: master asked");
@@ -601,4 +602,49 @@ test("bot flow: three wrong passwords cancel the import", async () => {
   assert.match(tg.allText(), /واردکردن لغو شد/);
   assert.equal((await store.listServers()).length, 0);
   assert.equal(await store.getState(), null);
+});
+
+// Regression (2026-12-20): a backup sealed by the REAL sv script
+// functions (openssl enc, 600000 iterations, fake data only:
+// backup password "fake-backup-pass", vault master
+// "fake-master-pass", one fake server app1) must open. The other
+// fixtures reimplement the seal in Node and could drift from
+// openssl unnoticed.
+const REAL_SVBAK = `SVVAULT2
+600000
+1299e7cbf09a21ba
+5iCg2AW9q/wOSC/Sco5/CaEr2VjZL5h4PuuW87tEreak0F0AILnCdfhOF1uwRoXDo0zfV/9gS40Es+RhVaE8hVZ8LxhbgttcY3PVUaMzM5Svforcr0rW34mhpfvNilUaaWz2umG4+KRurdI9P9Ica5sHuPkLCcRLuz7teJItj3YXtvXal/8oTWmtbATuFIFSCKf7iyg4v/jwOk5KEJVOi9DAArd9WuZOFjn9xtgIOqb7ONR4Q/avhSzvQptWbFHX0rtHgqGGLrOD12srOT79/PdwThgKXGVk9k1PaP5jbnYEQ9FZUX/5fgXLg2FWWCS9vYt1iCuXNEsxqZnh26WP8z8+LJ5iN36KhA/e9DcWtAiBgkMEs1HcO7ZzX/2KggAtbUkkyJ5bdMJju9Nu1y/Kk2WrGrxbgdBYI492qbrPnchhtzjdqsT/dp5obthWkJjSUOq0jY59pAx6BTJpW3YDqNtkllhnv4eqmCoqaoU1nFhOA3fH+aJs9eWJvYB5aw/jKnWywhxlmad+QSlpSgmzfz7Ve389Fj7S/vQ22NrOTm6c3H9sTYwD5DcSTPl3tjJiycPkAKrlYQ7XsgTBRxUUxg==
+997d48d19687e9c338a9bf8be7530353645a4583d7708a5b81fbd4473585edf4`;
+
+test("real sv-sealed backup opens; master password alone does not", async () => {
+  const bytes = new TextEncoder().encode(REAL_SVBAK);
+  const opened = await openSvSealed(bytes, BACKUP_PW);
+  assert.equal(opened?.kind, "tar");
+  const files = await parseTarGz(opened.bytes);
+  const parts = bundleParts(files);
+  assert.match(parts.hostsText, /Host app1/);
+  const vault = await openSvSealed(parts.vaultBytes, MASTER_PW);
+  assert.equal(vault?.kind, "vault");
+  assert.equal(vault.entries.get("app1"), "fake-server-pass");
+  // The two passwords are different doors: master on the outer
+  // file is a wrong password, reported as exactly that.
+  const wrong = await openSvSealedDetailed(bytes, MASTER_PW);
+  assert.deepEqual(wrong, { ok: false, reason: "wrong-password" });
+});
+
+test("stray keyboard space does not read as a wrong password", async () => {
+  const bytes = new TextEncoder().encode(REAL_SVBAK);
+  const opened = await openSvSealedTolerant(bytes, ` ${BACKUP_PW} `);
+  assert.equal(opened.ok, true);
+  assert.equal(opened.result.kind, "tar");
+});
+
+test("format problems are not reported as a wrong password", async () => {
+  const bad = new TextEncoder().encode("SVVAULT2\n600000\nxyz\nAAAA\n00\n");
+  assert.deepEqual(await openSvSealedDetailed(bad, BACKUP_PW),
+    { ok: false, reason: "bad-format" });
+  const huge = new TextEncoder().encode(
+    REAL_SVBAK.replace("\n600000\n", "\n9000000\n"));
+  assert.deepEqual(await openSvSealedDetailed(huge, BACKUP_PW),
+    { ok: false, reason: "iterations" });
 });
