@@ -75,7 +75,7 @@ settings changes). Your server, your responsibility.
 - Control keys as fixed commands: `/ctrlc`, `/ctrlz`, `/ctrld`,
   `/tab`, `/up`, `/down`, `/enter` — they bypass the queue and
   reach the terminal immediately.
-- Many sessions at once, Termux-tab style: `/newsession`,
+- Many sessions at once, like terminal tabs: `/newsession`,
   `/sessions`, `/endsession <n>`; safety ceiling 20 simultaneous
   sessions. Idle sessions auto-close after ten minutes unless
   `/keepalive` is on for that session.
