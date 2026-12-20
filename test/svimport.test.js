@@ -691,3 +691,132 @@ test("base64 wrapper, plain tar, and sniff diagnostic", async () => {
   assert.equal(sniffSvBytes(new Uint8Array([1, 2, 3])).type, "binary");
   assert.equal(sniffSvBytes(new Uint8Array()).type, "empty");
 });
+
+// Regression (2026-12-20 screenshot): with a server selected and a
+// live session, /importsv was sent repeatedly and the .svbak file
+// then landed on the selected server as a plain upload
+// (/root/sv-backup-....svbak) instead of entering the import flow.
+// The import state must survive repeats and stray text, keep the
+// selected server, and a sealed sv file must never be uploaded
+// even if the flow state was lost (ready state).
+async function addSelectedServer(bot) {
+  await bot.handleUpdate(msg("/addserver"));
+  await bot.handleUpdate(msg("خانه"));
+  await bot.handleUpdate(msg("203.0.113.10"));
+  await bot.handleUpdate(cb("v1:portdef"));
+  await bot.handleUpdate(msg("deploy"));
+  await bot.handleUpdate(cb("v1:authpw"));
+  await bot.handleUpdate(msg("fake-password-123"));
+  await bot.handleUpdate(cb("v1:sudono"));
+  await bot.handleUpdate(cb("v1:jumpnone"));
+  await bot.handleUpdate(cb("v1:addok"));
+}
+
+test("repeated /importsv then document imports, never uploads",
+  async () => {
+    const { store, tg, ssh, bot } = setup();
+    await bot.handleUpdate(msg(SETUP));
+    await addSelectedServer(bot);
+    const [server] = await store.listServers();
+    assert.equal((await store.getState())?.step, "ready");
+    tg.filesBytes.set("sv1", svbakBytes());
+    await bot.handleUpdate(msg("/importsv"));
+    await bot.handleUpdate(msg("/importsv"));
+    await bot.handleUpdate(msg("stray text"));
+    await bot.handleUpdate(msg("/importsv"));
+    const state = await store.getState();
+    assert.equal(state?.step, "importsv_file",
+      "repeats reset to the file step cleanly");
+    assert.equal(state?.serverId, server.id,
+      "selected server survives repeated /importsv");
+    const fileMsg = docMsg("sv1", 111,
+      { fileName: "sv-backup-20261220-042404.svbak" });
+    await bot.handleUpdate(fileMsg);
+    assert.equal((await store.getState())?.step, "importsv_pw",
+      "document enters the import flow");
+    assert.match(tg.allText(), /رمز پشتیبان را بفرست/);
+    assert.equal(
+      ssh.fileCalls.filter((c) => c.op === "upload").length, 0,
+      "backup file is never uploaded to the server");
+  });
+
+test("sealed .svbak in ready state imports instead of uploading",
+  async () => {
+    const { store, tg, ssh, bot } = setup();
+    await bot.handleUpdate(msg(SETUP));
+    await addSelectedServer(bot);
+    assert.equal((await store.getState())?.step, "ready");
+    tg.filesBytes.set("sv1", svbakBytes());
+    // No /importsv first: the flow state is simply not there
+    // (lost/expired/overwritten). A sealed sv backup is
+    // secret-bearing and unambiguous; it must not land on the
+    // selected server as a plain upload.
+    await bot.handleUpdate(docMsg("sv1", 111,
+      { fileName: "sv-backup-20261220-042404.svbak" }));
+    assert.equal((await store.getState())?.step, "importsv_pw");
+    assert.match(tg.allText(), /رمز پشتیبان را بفرست/);
+    assert.equal(
+      ssh.fileCalls.filter((c) => c.op === "upload").length, 0,
+      "sealed backup is never uploaded to the server");
+  });
+
+test("document mid-import and captioned /importsv never upload",
+  async () => {
+    const { store, tg, ssh, bot } = setup();
+    await bot.handleUpdate(msg(SETUP));
+    await addSelectedServer(bot);
+    const uploads = () =>
+      ssh.fileCalls.filter((c) => c.op === "upload").length;
+    tg.filesBytes.set("sv1", svbakBytes());
+    tg.filesBytes.set("hosts1", new TextEncoder().encode(HOSTS_TEXT));
+    tg.filesBytes.set("junk1", new TextEncoder().encode("not an sv file"));
+
+    // Into the password step, then a plain hosts document
+    // instead of the password: it is read as an sv import file
+    // (summary: no credentials in a plain hosts file), never a
+    // server upload.
+    await bot.handleUpdate(msg("/importsv"));
+    await bot.handleUpdate(docMsg("sv1", 111,
+      { fileName: "sv-backup-fake.svbak" }));
+    assert.equal((await store.getState())?.step, "importsv_pw");
+    // Repeated /importsv mid-flow resets to the file step.
+    await bot.handleUpdate(msg("/importsv"));
+    assert.equal((await store.getState())?.step, "importsv_file");
+    await bot.handleUpdate(docMsg("sv1", 111,
+      { fileName: "sv-backup-fake.svbak" }));
+    assert.equal((await store.getState())?.step, "importsv_pw");
+    await bot.handleUpdate(docMsg("hosts1", 111,
+      { fileName: "sv_hosts" }));
+    assert.match(tg.allText(), /هیچ سروری از این فایل آمادهٔ واردشدن نیست/,
+      "hosts document mid-import enters the import flow");
+    assert.equal(uploads(), 0);
+
+    // Reach the confirm step, then send junk instead of
+    // confirming: back to the import file step, no upload.
+    await bot.handleUpdate(msg("/importsv"));
+    await bot.handleUpdate(docMsg("sv1", 111,
+      { fileName: "sv-backup-fake.svbak" }));
+    await bot.handleUpdate(msg(BACKUP_PW));
+    assert.equal((await store.getState())?.step, "importsv_vault_pw");
+    await bot.handleUpdate(msg(MASTER_PW));
+    assert.equal((await store.getState())?.step, "importsv_confirm");
+    await bot.handleUpdate(docMsg("junk1", 111,
+      { fileName: "junk.txt" }));
+    assert.equal((await store.getState())?.step, "importsv_file");
+    assert.match(tg.allText(), /این فایل برنامهٔ sv نیست/);
+    assert.equal(uploads(), 0);
+
+    // Captioned /importsv from the ready state imports too,
+    // even for a plain (unsealed) hosts file that the sealed
+    // sniff alone would have let through to upload.
+    await bot.handleUpdate(msg("/cancel"));
+    const summariesBefore =
+      tg.allText().split("هیچ سروری از این فایل").length;
+    await bot.handleUpdate(docMsg("hosts1", 111,
+      { fileName: "sv_hosts", caption: "/importsv" }));
+    assert.ok(
+      tg.allText().split("هیچ سروری از این فایل").length >
+        summariesBefore,
+      "captioned document enters the import flow");
+    assert.equal(uploads(), 0);
+  });

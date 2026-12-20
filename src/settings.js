@@ -43,8 +43,10 @@ export function normalizeSettings(raw) {
   if (["silent", "always"].includes(value.exitMode)) {
     out.exitMode = value.exitMode;
   }
-  if ([1, 3, 10].includes(Number(value.tookThresholdSec))) {
-    out.tookThresholdSec = Number(value.tookThresholdSec);
+  // Strict: Number(true) === 1 and Number("3") === 3 must not
+  // smuggle a threshold out of junk stored/restored values.
+  if ([1, 3, 10].includes(value.tookThresholdSec)) {
+    out.tookThresholdSec = value.tookThresholdSec;
   }
   return out;
 }
@@ -63,7 +65,7 @@ export function applySetting(settings, key, value) {
   } else if (key === "exitMode" && ["silent", "always"].includes(value)) {
     next.exitMode = value;
   } else if (key === "tookThresholdSec" &&
-      [1, 3, 10].includes(Number(value))) {
+      ["1", "3", "10"].includes(value)) {
     next.tookThresholdSec = Number(value);
   } else {
     return null;
@@ -108,8 +110,11 @@ export function signalName(code) {
 
 function tookText(ms) {
   const sec = ms / 1000;
-  const shown = sec >= 60
-    ? `${Math.floor(sec / 60)}m${String(Math.round(sec % 60)).padStart(2, "0")}s`
+  // Round the total first: rounding the seconds remainder on
+  // its own rendered 119.6s as "1m60s" (and 59.96s as "60s").
+  const total = Math.round(sec);
+  const shown = total >= 60
+    ? `${Math.floor(total / 60)}m${String(total % 60).padStart(2, "0")}s`
     : `${Number(sec.toFixed(1))}s`;
   return `[took ${shown}]`;
 }
@@ -124,7 +129,8 @@ function tookText(ms) {
 export function exitLine(settings, code, ms) {
   const s = normalizeSettings(settings);
   if (!Number.isInteger(code)) return null;
-  const slow = typeof ms === "number" && ms >= s.tookThresholdSec * 1000;
+  const slow = typeof ms === "number" && Number.isFinite(ms) &&
+    ms >= s.tookThresholdSec * 1000;
   if (code === 0) {
     if (s.exitMode === "always") {
       return slow ? `[ok] 0 ${tookText(ms)}` : "[ok] 0";

@@ -3,10 +3,10 @@
 // the server dashboard carry no buttons; these commands replace the
 // old button rows. Buttons remain only for real choices.
 
-export const COMMANDS_VERSION = "2026-12-20-3";
+export const COMMANDS_VERSION = "2026-12-20-7";
 
 export const BOT_COMMAND_NAMES = [
-  "start", "menu", "servers", "info", "addserver", "status", "memory",
+  "start", "exit", "menu", "servers", "info", "addserver", "status", "memory",
   "disk", "uptime", "logs", "files", "pins", "pin", "repeat",
   "session", "newsession", "sessions", "oneshot", "keepalive",
   "endsession", "ctrlc", "ctrlz", "ctrld", "tab", "up",
@@ -20,7 +20,8 @@ export const BOT_COMMAND_NAMES = [
 
 const DESCRIPTIONS = {
   fa: {
-    start: "شروع و منوی اصلی",
+    start: "خانه، فهرست میزبان‌ها",
+    exit: "قطع نشست و برگشت به خانه",
     menu: "منوی اصلی",
     servers: "فهرست سرورها",
     info: "خلاصهٔ اطلاعات سرور",
@@ -77,7 +78,8 @@ const DESCRIPTIONS = {
     cancel: "لغو",
   },
   en: {
-    start: "Start and main menu",
+    start: "Home, host list",
+    exit: "Disconnect session, back home",
     menu: "Main menu",
     servers: "Server list",
     info: "Server info summary",

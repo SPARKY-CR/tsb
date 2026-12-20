@@ -3,6 +3,50 @@
 // message. Failures are swallowed (return false/null) so a Telegram
 // hiccup cannot crash the webhook or leak internals into the chat.
 
+/** Filename safe for a Telegram document: no separators, HTML,
+ * control/bidi marks, or unbounded length. */
+export function safeDocumentFilename(name, fallback = "output.txt") {
+  const base = String(name ?? "").split(/[\\/]/).pop() ?? "";
+  const clean = base
+    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069<>:"|?*]/g, "-")
+    .replace(/^\.+/, "").trim();
+  if (!clean) return fallback;
+  if (clean.length <= 100) return clean;
+  const dot = clean.lastIndexOf(".");
+  const ext = dot > 0 && clean.length - dot <= 12 ? clean.slice(dot) : "";
+  return clean.slice(0, 100 - ext.length) + ext;
+}
+
+/** Caption HTML sliced to 1024 without splitting a tag/entity
+ * or leaving tags unclosed (Telegram rejects broken HTML). */
+export function sliceCaptionHtml(html, limit = 1024) {
+  const text = String(html ?? "");
+  if (text.length <= limit) return text;
+  let cut = text.slice(0, limit);
+  const lastLt = cut.lastIndexOf("<");
+  if (lastLt > cut.lastIndexOf(">")) cut = cut.slice(0, lastLt);
+  const lastAmp = cut.lastIndexOf("&");
+  if (lastAmp > cut.lastIndexOf(";") &&
+      /^&[#A-Za-z0-9]{0,10}$/.test(cut.slice(lastAmp))) {
+    cut = cut.slice(0, lastAmp);
+  }
+  const stack = [];
+  for (const m of cut.matchAll(/<\/?([a-zA-Z][a-zA-Z0-9]*)[^>]*>/g)) {
+    const tag = m[1].toLowerCase();
+    if (m[0].startsWith("</")) {
+      const i = stack.lastIndexOf(tag);
+      if (i !== -1) stack.length = i;
+    } else if (!m[0].endsWith("/>")) stack.push(tag);
+  }
+  const suffix = stack.reverse().map((t) => `</${t}>`).join("");
+  if (cut.length + suffix.length > limit) {
+    cut = cut.slice(0, Math.max(0, limit - suffix.length));
+    const lt = cut.lastIndexOf("<");
+    if (lt > cut.lastIndexOf(">")) cut = cut.slice(0, lt);
+  }
+  return cut + suffix;
+}
+
 function inlineKeyboard(keyboard) {
   if (!keyboard) return undefined;
   return {
@@ -38,8 +82,11 @@ export class TelegramClient {
   noteRateLimit(body, status) {
     if ((body?.error_code ?? status) !== 429) return;
     const retry = Number(body?.parameters?.retry_after ?? 5);
+    // Respect a long flood-wait instead of hammering again
+    // after 60s and extending it; cap only against a bogus
+    // value bricking the bot for a day (round 40-24).
     const seconds = Number.isFinite(retry)
-      ? Math.min(60, Math.max(1, retry)) : 5;
+      ? Math.min(900, Math.max(1, retry)) : 5;
     this.cooldownUntil = Date.now() + seconds * 1000;
   }
 
@@ -69,6 +116,26 @@ export class TelegramClient {
   }
 
   async callResult(method, payload) {
+    // One retry for idempotent methods on a network error or
+    // 5xx: an edit/delete/answer that Telegram may or may not
+    // have applied is safe to repeat, and a transient blip must
+    // not leave a stale card or an undeleted secret message.
+    // Sends are never retried (a lost response would duplicate
+    // the message), and 429/4xx are never retried (round 40-24).
+    const idempotent = [
+      "editMessageText", "deleteMessage", "answerCallbackQuery",
+      "getFile", "getMe", "getMyCommands", "setMyCommands",
+      "setWebhook",
+    ].includes(method);
+    const first = await this.callResultOnce(method, payload);
+    if (first !== null || !idempotent || this.inCooldown()) return first;
+    if (!/^(network:|5\d\d:)/.test(this.lastError ?? "")) return first;
+    await new Promise((r) => setTimeout(r, 300));
+    if (this.inCooldown()) return first;
+    return this.callResultOnce(method, payload);
+  }
+
+  async callResultOnce(method, payload) {
     if (this.inCooldown()) {
       this.lastError = "429:cooldown";
       return null;
@@ -133,6 +200,20 @@ export class TelegramClient {
     });
   }
 
+  // Correct mime by extension: a .md document sent as
+  // text/markdown (not octet-stream) is what lets Telegram
+  // clients preview it rendered when tapped.
+  static mimeFor(filename) {
+    const ext = String(filename ?? "").toLowerCase()
+      .match(/\.([a-z0-9]+)$/)?.[1];
+    return {
+      md: "text/markdown", markdown: "text/markdown",
+      mdown: "text/markdown", txt: "text/plain",
+      json: "application/json", html: "text/html",
+      pdf: "application/pdf",
+    }[ext] ?? "application/octet-stream";
+  }
+
   /** Sends bytes as a document (long command output, downloaded
    * files). Filename/caption are caller-sanitized; the token only
    * ever appears in the request URL, never in logs or messages. */
@@ -148,15 +229,17 @@ export class TelegramClient {
     }
     try {
       const form = new FormData();
+      const safeName = safeDocumentFilename(filename);
       form.set("chat_id", String(chatId));
       if (captionHtml) {
-        form.set("caption", captionHtml);
+        form.set("caption", sliceCaptionHtml(captionHtml));
         form.set("parse_mode", "HTML");
       }
       form.set(
         "document",
-        new Blob([bytes], { type: "application/octet-stream" }),
-        filename,
+        new Blob([bytes],
+          { type: TelegramClient.mimeFor(safeName) }),
+        safeName,
       );
       const res = await this.fetchImpl(
         `https://api.telegram.org/bot${token}/sendDocument`,
@@ -215,31 +298,24 @@ export class TelegramClient {
    * with traversal, a leading slash or a backslash could point
    * the token-bearing URL at a different endpoint. */
   validFilePath(path) {
+    // Plain relative path of safe segments only: no query or
+    // fragment smuggling, no percent-encoded traversal, no
+    // empty/dot segments (round 40-24).
     return typeof path === "string" && path.length > 0 &&
-      path.length <= 512 && !path.startsWith("/") &&
-      !path.includes("\\") && !path.split("/").includes("..") &&
-      !/[\u0000-\u001f\u007f]/.test(path);
+      path.length <= 512 &&
+      /^[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/
+        .test(path) &&
+      !path.split("/").some((seg) => seg === "." || seg === "..");
   }
 
-  /** Downloads a file the owner sent (e.g. a private-key file). */
+  /** Downloads a file the owner sent (e.g. a private-key file).
+   * Goes through the streaming capped download: the old
+   * arrayBuffer() read buffered the whole file before checking
+   * the cap, so a lying/absent file_size could exhaust Worker
+   * memory (round 40-23). */
   async downloadFile(fileId, maxBytes = 64 * 1024) {
-    const info = await this.callResult("getFile", { file_id: fileId });
-    if (!info || !this.validFilePath(info.file_path)) return null;
-    if (typeof info.file_size === "number" && info.file_size > maxBytes) return null;
-    const token = await this.resolveToken();
-    if (!token) return null;
-    try {
-      const res = await this.fetchImpl(
-        `https://api.telegram.org/file/bot${token}/${info.file_path}`,
-        { signal: AbortSignal.timeout(15000) },
-      );
-      if (!res.ok) return null;
-      const buf = new Uint8Array(await res.arrayBuffer());
-      if (buf.length > maxBytes) return null;
-      return new TextDecoder().decode(buf);
-    } catch {
-      return null;
-    }
+    const bytes = await this.downloadFileBytes(fileId, maxBytes);
+    return bytes ? new TextDecoder().decode(bytes) : null;
   }
 
   /** Downloads a file the owner sent as raw bytes (uploads, edited
@@ -259,7 +335,15 @@ export class TelegramClient {
         `https://api.telegram.org/file/bot${token}/${info.file_path}`,
         { signal: AbortSignal.timeout(60000) },
       );
-      if (!res.ok) return null;
+      if (!res.ok) {
+        // A flood-wait on the file endpoint counts too: without
+        // this the next calls hammer straight into the limit.
+        let body = null;
+        try { body = await res.json(); } catch { /* non-JSON */ }
+        this.noteRateLimit(body, res.status);
+        this.lastError = `${body?.error_code ?? res.status}:download`;
+        return null;
+      }
       const declared = Number(res.headers?.get?.("content-length") ?? 0);
       if (declared > maxBytes) return null;
       if (!res.body?.getReader) {
@@ -306,7 +390,9 @@ export class TelegramClient {
     return this.call("setWebhook", {
       url,
       secret_token: secret,
-      allowed_updates: ["message", "callback_query"],
+      // edited_message only so a message edited into a secret
+      // can be deleted; edits never execute anything.
+      allowed_updates: ["message", "edited_message", "callback_query"],
       drop_pending_updates: true,
     });
   }

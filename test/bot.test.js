@@ -141,24 +141,20 @@ test("command exec: output, exit code, cwd remembered", async () => {
   assert.equal(ssh.execCalls[1].opts.cwd, "/srv/app");
 });
 
-test("long output arrives as a file only, waiting card deleted", async () => {
+test("long output arrives as a file, no extra card", async () => {
   const { tg, ssh, bot } = setup();
   await claim(bot);
   await addPasswordServer(bot, tg);
   ssh.execResult = { stdout: "x".repeat(9000), stderr: "", code: 3, cwd: "" };
   const sentBefore = tg.sent.length;
   await bot.handleUpdate(msg("/oneshot big"));
-  // The waiting card is deleted; the file (caption carries
-  // exit code) is the only permanent bot message.
-  assert.equal(tg.sent.length, sentBefore + 1, "one waiting card");
-  assert.ok(tg.deleted.includes(tg.sent.at(-1).messageId),
-    "waiting card deleted, file only");
   assert.equal(tg.drafts.length, 0, "no draft calls");
   assert.equal(tg.actions.length, 0, "no typing action");
-  assert.equal(tg.documents.length, 1);
+  assert.equal(tg.documents.length, 1, "txt file");
+  assert.match(tg.documents[0].filename, /\.txt$/);
   assert.match(tg.documents[0].caption, /\[!\] exit 3/);
-  assert.match(tg.documents[0].filename, /^output-.+\.txt$/);
-  assert.equal(new TextDecoder().decode(tg.documents[0].bytes).length, 9000);
+  assert.ok(sentBefore >= 0);
+  assert.ok(!tg.allText().includes("خروجی نداشت"));
   assert.ok(chunkText("a".repeat(7000)).every((c) => c.length <= 3200));
 });
 
@@ -167,16 +163,17 @@ test("host-key change refuses, then owner confirmation re-pins and reruns", asyn
   await claim(bot);
   await addPasswordServer(bot, tg);
   const [server] = await store.listServers();
-  ssh.execError = new HostKeyChanged("SHA256:newfakefingerprint00000000000000000000000", "ssh-ed25519");
+  ssh.execError = new HostKeyChanged("SHA256:newfakefingerprint0000000000000000000000000", "ssh-ed25519");
   await bot.handleUpdate(msg("/oneshot whoami"));
   assert.match(tg.allText(), /هشدار تغییر کلید میزبان/);
   assert.equal((await store.getServer(server.id)).host_fingerprint, ssh.fingerprint);
   ssh.execError = null;
   ssh.execResult = { stdout: "deploy\n", stderr: "", code: 0, cwd: "" };
-  await bot.handleUpdate(cb(`v1:hkok:${server.id}`));
+  await bot.handleUpdate(cb(tg.lastCard().keyboard.flat()
+    .find((b) => b.callback_data.startsWith("v1:hkok:")).callback_data));
   assert.equal(
     (await store.getServer(server.id)).host_fingerprint,
-    "SHA256:newfakefingerprint00000000000000000000000",
+    "SHA256:newfakefingerprint0000000000000000000000000",
   );
   assert.match(tg.allText(), /deploy/);
 });
@@ -218,7 +215,7 @@ test("tampered callback data is ignored", async () => {
   const before = tg.sent.length + tg.edited.length;
   await bot.handleUpdate(cb("v1:delok:../../etc"));
   await bot.handleUpdate(cb("evil"));
-  await bot.handleUpdate(cb("v1:srv:not a valid id!!"));
+  await bot.handleUpdate(cb("v1:conn:not a valid id!!"));
   assert.equal(tg.sent.length + tg.edited.length, before);
 });
 

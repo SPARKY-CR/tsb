@@ -10,8 +10,9 @@
 //              rsa-sha2-256 / rsa-sha2-512 (verified + pinned)
 //   cipher     aes256-gcm@openssh.com, aes128-gcm@openssh.com
 //   auth       password, keyboard-interactive, publickey
-//              (ed25519 / ecdsa-p256 / rsa; PKCS#8 PEM or
-//              unencrypted OpenSSH private keys)
+//              (ed25519 / ecdsa-p256+p384+p521 / rsa; PKCS#8 PEM
+//              dispatched on its DER OID, or unencrypted
+//              OpenSSH private keys)
 //   channels   session exec + shell/pty, window flow control
 // Encrypted private keys and mid-session rekey are not supported
 // on the jump hop and fail with a clear error instead of guessing.
@@ -194,25 +195,43 @@ async function loadOpenSshKey(pem) {
         { name: "RSASSA-PKCS1-v1_5" }, key, data)),
     };
   }
-  if (type === "ecdsa-sha2-nistp256") {
+  const ecType = {
+    "ecdsa-sha2-nistp256": { crv: "P-256", hash: "SHA-256", coord: 32 },
+    "ecdsa-sha2-nistp384": { crv: "P-384", hash: "SHA-384", coord: 48 },
+    "ecdsa-sha2-nistp521": { crv: "P-521", hash: "SHA-512", coord: 66 },
+  }[type];
+  if (ecType) {
     section.text(); // curve
     const point = section.string();
     const d = section.string();
+    const { coord } = ecType;
+    if (point.length !== 1 + 2 * coord || point[0] !== 4) {
+      throw new JumpSshError("key", "unreadable private key");
+    }
+    const pad = (bytes) => {
+      const trimmed = bytes[0] === 0 ? bytes.slice(1) : bytes;
+      const out = new Uint8Array(coord);
+      out.set(trimmed.slice(-coord),
+        coord - Math.min(coord, trimmed.length));
+      return out;
+    };
     const jwk = {
-      kty: "EC", crv: "P-256",
-      x: b64url(point.slice(1, 33)), y: b64url(point.slice(33, 65)),
-      d: b64url(d),
+      kty: "EC", crv: ecType.crv,
+      x: b64url(point.slice(1, 1 + coord)),
+      y: b64url(point.slice(1 + coord, 1 + 2 * coord)),
+      d: b64url(pad(d)),
     };
     const key = await crypto.subtle.importKey(
-      "jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]);
+      "jwk", jwk, { name: "ECDSA", namedCurve: ecType.crv },
+      false, ["sign"]);
     return {
-      alg: "ecdsa-sha2-nistp256", keyBlob,
+      alg: type, keyBlob,
       sign: async (data) => {
         const raw = new Uint8Array(await crypto.subtle.sign(
-          { name: "ECDSA", hash: "SHA-256" }, key, data));
+          { name: "ECDSA", hash: ecType.hash }, key, data));
         return concat([
-          sshStr(mpint(raw.slice(0, 32)).slice(4)),
-          sshStr(mpint(raw.slice(32, 64)).slice(4)),
+          sshStr(mpint(raw.slice(0, coord)).slice(4)),
+          sshStr(mpint(raw.slice(coord, 2 * coord)).slice(4)),
         ]);
       },
     };
@@ -220,42 +239,66 @@ async function loadOpenSshKey(pem) {
   throw new JumpSshError("key", `unsupported key type ${type}`);
 }
 
-/** Loads PKCS#8 PEM signing material (ed25519 / ecdsa-p256 / rsa). */
+/** Loads PKCS#8 PEM signing material (ed25519 / ecdsa
+ * p256+p384+p521 / rsa), dispatched on the DER algorithm OID
+ * exactly like ssh.js importPkcs8Key. Trial imports are NOT
+ * used: Workers WebCrypto wrongly accepts an RSA/EC PKCS#8
+ * as Ed25519, which then dies on export/sign with a bare
+ * internal error. */
 async function loadPkcs8Key(pem) {
   const der = pemToDer(pem);
-  const attempts = [
-    {
-      alg: "ssh-ed25519",
-      params: { name: "Ed25519" },
+  let i = 0;
+  const readLen = () => {
+    if (i >= der.length) throw new JumpSshError("key", "unreadable private key");
+    let len = der[i++];
+    if (len & 0x80) {
+      const n = len & 0x7f;
+      if (n < 1 || n > 4 || i + n > der.length) {
+        throw new JumpSshError("key", "unreadable private key");
+      }
+      len = 0;
+      for (let k = 0; k < n; k++) len = (len << 8) | der[i++];
+    }
+    return len;
+  };
+  const readOid = () => {
+    if (der[i++] !== 0x06) {
+      throw new JumpSshError("key", "unreadable private key");
+    }
+    const len = readLen();
+    if (len < 1 || i + len > der.length) {
+      throw new JumpSshError("key", "unreadable private key");
+    }
+    const oid = [...der.subarray(i, i + len)]
+      .map((b) => b.toString(16).padStart(2, "0")).join("");
+    i += len;
+    return oid;
+  };
+  if (der[i++] !== 0x30) {
+    throw new JumpSshError("key", "unreadable private key");
+  }
+  readLen();
+  if (der[i++] !== 0x02) {
+    throw new JumpSshError("key", "unreadable private key");
+  }
+  const versionLen = readLen();
+  i += versionLen; // version (not i += readLen(): compound
+  // assignment reads i before readLen advances it)
+  if (der[i++] !== 0x30) {
+    throw new JumpSshError("key", "unreadable private key");
+  }
+  readLen();
+  const oid = readOid();
+  let spec = {
+    "2b6570": {
+      alg: "ssh-ed25519", params: { name: "Ed25519" },
       blob: async (key) => {
         const jwk = await crypto.subtle.exportKey("jwk", key);
         return concat([sshStr("ssh-ed25519"), sshStr(b64urlDecode(jwk.x))]);
       },
       sign: (key, data) => crypto.subtle.sign({ name: "Ed25519" }, key, data),
     },
-    {
-      alg: "ecdsa-sha2-nistp256",
-      params: { name: "ECDSA", namedCurve: "P-256" },
-      blob: async (key) => {
-        const jwk = await crypto.subtle.exportKey("jwk", key);
-        const point = concat([
-          Uint8Array.from([4]),
-          b64urlDecode(jwk.x), b64urlDecode(jwk.y),
-        ]);
-        return concat([
-          sshStr("ecdsa-sha2-nistp256"), sshStr("nistp256"), sshStr(point),
-        ]);
-      },
-      sign: async (key, data) => {
-        const raw = new Uint8Array(await crypto.subtle.sign(
-          { name: "ECDSA", hash: "SHA-256" }, key, data));
-        return concat([
-          sshStr(mpint(raw.slice(0, 32)).slice(4)),
-          sshStr(mpint(raw.slice(32, 64)).slice(4)),
-        ]);
-      },
-    },
-    {
+    "2a864886f70d010101": {
       alg: "rsa-sha2-256",
       params: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
       blob: async (key) => {
@@ -268,20 +311,71 @@ async function loadPkcs8Key(pem) {
       sign: (key, data) => crypto.subtle.sign(
         { name: "RSASSA-PKCS1-v1_5" }, key, data),
     },
-  ];
-  for (const attempt of attempts) {
-    try {
-      const key = await crypto.subtle.importKey(
-        "pkcs8", der, attempt.params, true, ["sign"]);
-      return {
-        alg: attempt.alg,
-        keyBlob: await attempt.blob(key),
-        sign: async (data) =>
-          new Uint8Array(await attempt.sign(key, data)),
-      };
-    } catch { /* try next algorithm */ }
+  }[oid];
+  if (oid === "2a8648ce3d0201") {
+    // id-ecPublicKey + curve parameter OID.
+    const curve = {
+      "2a8648ce3d030107": {
+        alg: "ecdsa-sha2-nistp256", curveName: "nistp256",
+        namedCurve: "P-256", hash: "SHA-256", coord: 32,
+      },
+      "2b81040022": {
+        alg: "ecdsa-sha2-nistp384", curveName: "nistp384",
+        namedCurve: "P-384", hash: "SHA-384", coord: 48,
+      },
+      "2b81040023": {
+        alg: "ecdsa-sha2-nistp521", curveName: "nistp521",
+        namedCurve: "P-521", hash: "SHA-512", coord: 66,
+      },
+    }[readOid()];
+    if (!curve) {
+      throw new JumpSshError("key", "unsupported EC curve in private key");
+    }
+    const padCoord = (bytes) => {
+      const out = new Uint8Array(curve.coord);
+      out.set(bytes.slice(-curve.coord),
+        curve.coord - Math.min(curve.coord, bytes.length));
+      return out;
+    };
+    spec = {
+      alg: curve.alg,
+      params: { name: "ECDSA", namedCurve: curve.namedCurve },
+      blob: async (key) => {
+        const jwk = await crypto.subtle.exportKey("jwk", key);
+        const point = concat([
+          Uint8Array.from([4]),
+          padCoord(b64urlDecode(jwk.x)),
+          padCoord(b64urlDecode(jwk.y)),
+        ]);
+        return concat([
+          sshStr(curve.alg), sshStr(curve.curveName), sshStr(point),
+        ]);
+      },
+      sign: async (key, data) => {
+        const raw = new Uint8Array(await crypto.subtle.sign(
+          { name: "ECDSA", hash: curve.hash }, key, data));
+        return concat([
+          sshStr(mpint(raw.slice(0, curve.coord)).slice(4)),
+          sshStr(mpint(raw.slice(curve.coord, 2 * curve.coord)).slice(4)),
+        ]);
+      },
+    };
   }
-  throw new JumpSshError("key", "unreadable private key");
+  if (!spec) {
+    throw new JumpSshError("key", "unsupported private key algorithm");
+  }
+  let key;
+  try {
+    key = await crypto.subtle.importKey(
+      "pkcs8", der, spec.params, true, ["sign"]);
+  } catch {
+    throw new JumpSshError("key", "unreadable private key");
+  }
+  return {
+    alg: spec.alg,
+    keyBlob: await spec.blob(key),
+    sign: async (data) => new Uint8Array(await spec.sign(key, data)),
+  };
 }
 
 export async function loadSigningKey(pem) {
@@ -687,9 +781,12 @@ async function deriveKeys(sharedSecret, hash, sessionId, cipherName) {
 
 // ------------------------------------------------------------ channel
 
-class JumpChannel {
-  constructor(transport) {
+/** One session channel. Exported for timeout regression tests
+ * with a fake transport. */
+export class JumpChannel {
+  constructor(transport, timeoutMs = 20000) {
     this.transport = transport;
+    this.timeoutMs = timeoutMs;
     this.localId = transport.nextChannelId++;
     this.remoteId = null;
     this.peerWindow = 0;
@@ -734,6 +831,11 @@ class JumpChannel {
     if (this.closedFlag) return;
     this.closedFlag = true;
     this.transport.channels.delete(this.localId);
+    // A pending open/request must fail now, not at its deadline.
+    this.openReject?.(
+      new JumpSshError("closed", "channel closed"));
+    this.requestReject?.(
+      new JumpSshError("closed", "channel closed"));
     try { this.stdoutController?.close(); } catch { /* closed */ }
     try { this.stderrController?.close(); } catch { /* closed */ }
     this.exitResolve({ code: this.exitCode ?? 0, signal: null });
@@ -742,27 +844,69 @@ class JumpChannel {
       new JumpSshError("closed", "channel closed"));
   }
 
+  /** Deadline for channel open / request replies: a target
+   * that auths but never answers must not hang exec/shell
+   * (or hold a live-session slot) forever. */
+  async withDeadline(promise, label) {
+    let timer;
+    const deadline = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(
+        new JumpSshError("timeout", label)), this.timeoutMs);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([promise, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async open() {
     const opened = new Promise((resolve, reject) => {
       this.openResolve = resolve;
       this.openReject = reject;
     });
-    await this.transport.sendPacket(concat([
-      Uint8Array.from([90]), sshStr("session"), u32(this.localId),
-      u32(this.ownWindow), u32(32768),
-    ]));
-    await opened;
+    try {
+      await this.withDeadline((async () => {
+        await this.transport.sendPacket(concat([
+          Uint8Array.from([90]), sshStr("session"), u32(this.localId),
+          u32(this.ownWindow), u32(32768),
+        ]));
+        await opened;
+      })(), "channel open timeout");
+    } catch (err) {
+      // Forget the channel: a late open-confirmation for this
+      // local id is then ignored by routeChannel, and no
+      // half-open channel lingers in the transport map.
+      this.transport.channels.delete(this.localId);
+      this.closedFlag = true;
+      throw err;
+    } finally {
+      this.openResolve = null;
+      this.openReject = null;
+    }
   }
 
   async request(name, extra = new Uint8Array(0), wantReply = true) {
     const replied = wantReply
-      ? new Promise((resolve) => { this.requestResolve = resolve; })
+      ? new Promise((resolve, reject) => {
+          this.requestResolve = resolve;
+          this.requestReject = reject;
+        })
       : Promise.resolve(true);
-    await this.transport.sendPacket(concat([
-      Uint8Array.from([98]), u32(this.remoteId), sshStr(name),
-      Uint8Array.from([wantReply ? 1 : 0]), extra,
-    ]));
-    const ok = await replied;
+    let ok;
+    try {
+      ok = await this.withDeadline((async () => {
+        await this.transport.sendPacket(concat([
+          Uint8Array.from([98]), u32(this.remoteId), sshStr(name),
+          Uint8Array.from([wantReply ? 1 : 0]), extra,
+        ]));
+        return replied;
+      })(), `channel request ${name} timeout`);
+    } finally {
+      this.requestResolve = null;
+      this.requestReject = null;
+    }
     if (!ok) {
       throw new JumpSshError("channel", `request ${name} refused`);
     }
@@ -881,6 +1025,7 @@ export async function connectOverChannel(channel, cred, {
     return await Promise.race([
       handshake(transport, cred, {
         expectedFingerprint, onKeyboardInteractive: guardedKi,
+        timeoutMs,
       }),
       timeout,
     ]);
@@ -894,7 +1039,7 @@ export async function connectOverChannel(channel, cred, {
 }
 
 async function handshake(transport, cred, {
-  expectedFingerprint, onKeyboardInteractive,
+  expectedFingerprint, onKeyboardInteractive, timeoutMs = 20000,
 }) {
   await transport.channel.write(enc.encode(CLIENT_VERSION + "\r\n"));
   const serverVersion = await transport.readVersion();
@@ -1028,13 +1173,13 @@ async function handshake(transport, cred, {
       Uint8Array.from([1]), sshStr(signing.alg), sshStr(signing.keyBlob),
       sshStr(concat([sshStr(signing.alg), sshStr(signature)])),
     ])));
-    if (result.ok) return makeSession(transport, fingerprint);
+    if (result.ok) return makeSession(transport, fingerprint, timeoutMs);
     methods = result.methods ?? [];
     if (result.partial && onKeyboardInteractive &&
         methods.includes("keyboard-interactive")) {
       const ki = await tryAuth(() =>
         authPacket("keyboard-interactive", concat([sshStr(""), sshStr("")])));
-      if (ki.ok) return makeSession(transport, fingerprint);
+      if (ki.ok) return makeSession(transport, fingerprint, timeoutMs);
     }
     throw new JumpSshError("auth", "publickey authentication rejected");
   }
@@ -1042,7 +1187,7 @@ async function handshake(transport, cred, {
     const result = await tryAuth(() => authPacket("password", concat([
       Uint8Array.from([0]), sshStr(cred.password),
     ])));
-    if (result.ok) return makeSession(transport, fingerprint);
+    if (result.ok) return makeSession(transport, fingerprint, timeoutMs);
     methods = result.methods ?? [];
     if (!methods.includes("keyboard-interactive")) {
       throw new JumpSshError("auth", "password authentication rejected");
@@ -1051,16 +1196,16 @@ async function handshake(transport, cred, {
   if (onKeyboardInteractive) {
     const ki = await tryAuth(() =>
       authPacket("keyboard-interactive", concat([sshStr(""), sshStr("")])));
-    if (ki.ok) return makeSession(transport, fingerprint);
+    if (ki.ok) return makeSession(transport, fingerprint, timeoutMs);
   }
   throw new JumpSshError("auth", "authentication rejected");
 }
 
-function makeSession(transport, fingerprint) {
+function makeSession(transport, fingerprint, timeoutMs = 20000) {
   return {
     fingerprint,
     async exec(command, { stdin = null, maxStdout = 2 * 1024 * 1024 } = {}) {
-      const ch = new JumpChannel(transport);
+      const ch = new JumpChannel(transport, timeoutMs);
       await ch.open();
       const collect = async (stream, cap) => {
         const reader = stream.getReader();
@@ -1086,7 +1231,12 @@ function makeSession(transport, fingerprint) {
         ch.stderr, Math.min(maxStdout, 2 * 1024 * 1024));
       stdoutP.catch(() => {});
       stderrP.catch(() => {});
-      await ch.request("exec", sshStr(command), true);
+      try {
+        await ch.request("exec", sshStr(command), true);
+      } catch (err) {
+        await ch.close().catch(() => {});
+        throw err;
+      }
       if (stdin !== null) await ch.write(stdin);
       await ch.eof();
       const [stdout, stderr, exit] = await Promise.all([
@@ -1098,16 +1248,21 @@ function makeSession(transport, fingerprint) {
       };
     },
     async shell({ pty } = {}) {
-      const ch = new JumpChannel(transport);
-      await ch.open();
-      if (pty) {
-        await ch.request("pty-req", concat([
-          sshStr(pty.term ?? "xterm-256color"),
-          u32(pty.cols ?? 100), u32(pty.rows ?? 30), u32(0), u32(0),
-          sshStr(""),
-        ]), true);
+      const ch = new JumpChannel(transport, timeoutMs);
+      try {
+        await ch.open();
+        if (pty) {
+          await ch.request("pty-req", concat([
+            sshStr(pty.term ?? "xterm-256color"),
+            u32(pty.cols ?? 100), u32(pty.rows ?? 30), u32(0), u32(0),
+            sshStr(""),
+          ]), true);
+        }
+        await ch.request("shell", new Uint8Array(0), true);
+      } catch (err) {
+        await ch.close().catch(() => {});
+        throw err;
       }
-      await ch.request("shell", new Uint8Array(0), true);
       return ch;
     },
     async close() {

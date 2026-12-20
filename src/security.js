@@ -176,13 +176,23 @@ export function parseCallback(data) {
   const simple = [
     "menu", "add", "cancel", "authpw", "authkey", "authfile",
     "portdef", "sudoyes", "sudono", "help", "refresh", "addok",
-    "fup", "fback", "jumpnone", "authgenkey",
+    "fup", "fback", "jumpnone", "authgenkey", "homesearch", "homeimport",
   ];
   if (simple.includes(action)) {
     return parts.length === 2 ? { action } : null;
   }
+  if (action === "homepage") {
+    // Home pagination carries a page number, not a server id
+    // (bot.js: callbackData("homepage", cur ± 1), read back as
+    // Number(cb.id)). It must not go through the id whitelist:
+    // "1" is not an 8-32 char id, so every page tap was dropped.
+    return parts.length === 3 && INDEX_RE.test(arg ?? "")
+      ? { action, id: arg, page: Number(arg) }
+      : null;
+  }
   const withId = [
-    "srv", "delok", "hkok", "favnew", "fav", "favdel", "dangerok",
+    "srv", "conn", "prof", "pstatus", "pfiles", "psessions",
+    "psettings", "pdelete", "delok", "hkok", "favnew", "fav", "favdel", "dangerok",
     "dangercancel",
     "sesspick", "sessclose", "snip", "snipdel", "hist",
     "jumppick", "genkeypick", "confirmok", "confirmcancel",
@@ -210,9 +220,13 @@ export function parseCallback(data) {
       "on", "off", "silent", "always",
       "1", "3", "10",
     ];
-    return parts.length === 4 && keys.includes(arg) &&
-        values.includes(arg2)
-      ? { action, key: arg, value: arg2 }
+    // Optional 5th part: where Back returns ("home" or the
+    // profile's server id) so toggles keep their origin card.
+    const back = parts[4];
+    return (parts.length === 4 ||
+        (parts.length === 5 && (back === "home" || ID_RE.test(back)))) &&
+        keys.includes(arg) && values.includes(arg2)
+      ? { action, key: arg, value: arg2, back: back ?? "home" }
       : null;
   }
   if (["fgo", "fdl", "fview", "fpage"].includes(action)) {
@@ -226,10 +240,11 @@ export function parseCallback(data) {
   return null;
 }
 
-export function callbackData(action, arg, arg2) {
+export function callbackData(action, arg, arg2, arg3) {
   let out = `v1:${action}`;
   if (arg !== undefined && arg !== null) out += `:${arg}`;
   if (arg2 !== undefined && arg2 !== null) out += `:${arg2}`;
+  if (arg3 !== undefined && arg3 !== null) out += `:${arg3}`;
   return out;
 }
 

@@ -27,12 +27,16 @@ import {
   isValidPort, isValidUser, newId, parseCallback, sanitizeText,
   shellQuote, timingSafeEqual,
 } from "./security.js";
-import { classifyKey, normalizeKey, HostKeyChanged } from "./ssh.js";
+import {
+  classifyKey, isUsableSudoPassword, keyNeedsPassphrase,
+  normalizeKey, HostKeyChanged,
+} from "./ssh.js";
 import { isDangerousCommand } from "./danger.js";
 import { BOT_COMMAND_NAMES, botCommands, COMMANDS_VERSION } from "./commands.js";
 import { normalizeLang, t as translate } from "./i18n.js";
 import {
-  AnsiStripper, CONTROL_BYTES, appendTerminalText, parsePromptPath,
+  AnsiStripper, CONTROL_BYTES, appendTerminalText,
+  collapseProgressLines, latestProgress, parsePromptPath,
   parsePromptUser, resolveCdCommand,
 } from "./session.js";
 import {
@@ -48,6 +52,7 @@ import {
   MAX_ENV_VARS, MAX_HISTORY, MAX_HISTORY_CHARS, MAX_SNIPPETS,
   MAX_SNIPPET_CHARS, MAX_SNIPPET_VARS, MAX_STARTUP, MAX_STARTUP_CHARS,
   SECURITY_SCRIPT, SNIPPET_NAME_RE, buildTranscript, envPrefix,
+  isSafeEnvName,
   filterHistory, followCommand, groupServers, maskFingerprint,
   parseEnvSet, parseSecurity, parseTags, securitySection,
   serializeTags, serverMatches, snippetVariables, splitNameTags,
@@ -90,9 +95,95 @@ const SESSION_MAX_BUFFER_CHARS = 512000;
 const SESSION_MAX_TOTAL_CHARS = 1000000;
 const SESSION_READY_MS = 2500;
 const SESSION_FILE_MIN_INTERVAL_MS = 10000;
+const SESSION_PROGRESS_EDIT_MS = 1200;
+// While a command still runs, output up to this size stays in
+// the live card instead of being shipped as a mid-run file, so
+// the final lines and exit status land in the same card.
+const SESSION_LIVE_MAX_CHARS = 60000;
 const SESSION_HELD_MAX_CHARS = 4096;
 const DEAD_SLOT_TTL_MS = 7 * 24 * 3600000;
 const DEAD_SLOT_MAX = 20;
+
+// `cat README.md` / `head -n 50 docs/x.markdown`: a read-only
+// viewer command on markdown file(s) only. Pipes/redirects
+// disqualify. Long output of such a command is sent as the
+// .md document itself (real filename, text/markdown mime via
+// telegram.js) so Telegram can preview it rendered on tap,
+// instead of a session*.txt dump.
+export function markdownCommandFile(command) {
+  const text = String(command ?? "").trim();
+  if (!text || /[|<>;`]/.test(text) || text.includes("$(")) return null;
+  const m = text.match(
+    /^(?:sudo\s+)?(?:cat|head|tail|less|more|bat|batcat)\b(.*)$/);
+  if (!m) return null;
+  const args = m[1].match(/'[^']*'|"[^"]*"|\S+/g) ?? [];
+  const files = args.filter((a) => !a.startsWith("-") &&
+    !/^\d+$/.test(a))
+    .map((a) => a.replace(/^['"]|['"]$/g, ""));
+  if (!files.length || !files.every((f) =>
+    /\.(md|markdown|mdown)$/i.test(f))) return null;
+  return files.length === 1
+    ? files[0].split("/").pop() : "output.md";
+}
+
+/** Only an exact `cat <one .md file>` (no flags/viewers/pipes)
+ * earns the rendered .md document, and callers additionally
+ * require exit 0 with no stderr: head/tail/less output, a
+ * multi-file cat, or a failed cat is a plain .txt dump, never
+ * a document pretending to be the file itself (batch D). */
+export function exactCatMarkdownFile(command) {
+  const m = String(command ?? "").trim()
+    .match(/^cat\s+('[^']+'|"[^"]+"|\S+)$/);
+  if (!m) return null;
+  const file = m[1].replace(/^['"]|['"]$/g, "");
+  if (!/\.(md|markdown|mdown)$/i.test(file)) return null;
+  return file.split("/").pop();
+}
+
+/** Document filename that cannot carry path separators, HTML,
+ * control/bidi marks or an unbounded name into Telegram. */
+export function safeDocumentFilename(name, fallback = "output.txt") {
+  const base = String(name ?? "").split(/[\\/]/).pop() ?? "";
+  const clean = base
+    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069<>:"|?*]/g, "-")
+    .replace(/^\.+/, "").trim();
+  if (!clean) return fallback;
+  if (clean.length <= 100) return clean;
+  const dot = clean.lastIndexOf(".");
+  const ext = dot > 0 && clean.length - dot <= 12 ? clean.slice(dot) : "";
+  return clean.slice(0, 100 - ext.length) + ext;
+}
+
+/** Slice caption HTML to Telegram's 1024 limit without cutting
+ * a tag or entity in half and without leaving tags unclosed. */
+export function sliceCaptionHtml(html, limit = 1024) {
+  const text = String(html ?? "");
+  if (text.length <= limit) return text;
+  let cut = text.slice(0, limit);
+  const lastLt = cut.lastIndexOf("<");
+  if (lastLt > cut.lastIndexOf(">")) cut = cut.slice(0, lastLt);
+  const lastAmp = cut.lastIndexOf("&");
+  if (lastAmp > cut.lastIndexOf(";") &&
+      /^&[#A-Za-z0-9]{0,10}$/.test(cut.slice(lastAmp))) {
+    cut = cut.slice(0, lastAmp);
+  }
+  const stack = [];
+  for (const m of cut.matchAll(/<\/?([a-zA-Z][a-zA-Z0-9]*)[^>]*>/g)) {
+    const tag = m[1].toLowerCase();
+    if (m[0].startsWith("</")) {
+      const i = stack.lastIndexOf(tag);
+      if (i !== -1) stack.length = i;
+    } else if (!m[0].endsWith("/>")) stack.push(tag);
+  }
+  let suffix = stack.reverse().map((t) => `</${t}>`).join("");
+  if (cut.length + suffix.length > limit) {
+    cut = cut.slice(0, Math.max(0, limit - suffix.length));
+    // Re-trim a tag/entity the second cut may have split.
+    const lt = cut.lastIndexOf("<");
+    if (lt > cut.lastIndexOf(">")) cut = cut.slice(0, lt);
+  }
+  return cut + suffix;
+}
 
 // Quick actions run structured scripts (see quick.js) and render
 // as labelled tables; unparseable output falls back to the raw
@@ -129,6 +220,27 @@ export function chunkText(text, size = CHUNK) {
   }
   if (cur || chunks.length === 0) chunks.push(cur);
   return chunks;
+}
+
+/** Longest head (or tail) of text whose HTML-escaped form fits
+ * the budget. Cards sliced by raw length alone blew past
+ * Telegram's message limit when the output was escape-dense
+ * (3500 "&" -> 17500 escaped chars) and the send simply failed,
+ * leaving a stuck placeholder (round 40-28). */
+export function fitEscaped(text, size = CHUNK, { tail = false } = {}) {
+  const raw = String(text ?? "");
+  // Only the last `size` raw chars can fit a tail budget (every
+  // char costs at least 1 escaped), so never spread a 512k body.
+  const chars = tail ? [...raw.slice(-(size + 2))].reverse() : raw;
+  const picked = [];
+  let used = 0;
+  for (const ch of chars) {
+    const len = ESCAPED_LEN[ch] ?? ch.length;
+    if (used + len > size) break;
+    picked.push(ch);
+    used += len;
+  }
+  return (tail ? picked.reverse() : picked).join("");
 }
 
 // One SSH call gathers the whole server summary; every field is
@@ -195,16 +307,36 @@ export function maskSecrets(text) {
     // Authorization headers, any scheme.
     .replace(/(authorization\s{0,8}[:=]\s{0,8})(?:bearer|basic|token)?\s{0,8}\S+/gi, "$1•••")
     .replace(/\bBearer\s+\S+/gi, "Bearer •••")
+    // Separate short password flag in the commands that take
+    // one (sshpass/docker login/mysql family/htpasswd -b):
+    // history labels showed these values in plain text.
+    .replace(/\b(sshpass\s+(?:-\S+\s+){0,3}-p\s+)\S+/gi, "$1•••")
+    .replace(/\b(sshpass\s+(?:-\S+\s+){0,3}-p)\S+/gi, "$1•••")
+    .replace(/\b(docker\s+login\b[^\n]{0,200}?\s(?:-p|--password)(?:=|\s+))\S+/gi,
+      "$1•••")
+    .replace(/\b((?:mysql|mysqldump|mariadb|mariadb-dump)\b[^\n]{0,200}?\s-p\s+)\S+/gi,
+      "$1•••")
+    .replace(/\b(htpasswd\s+-\S*b\S*\s+\S+\s+\S+\s+)\S+/gi, "$1•••")
     // KEY=value / KEY: value where the key smells secret, plus the
     // plain password/token/secret words in any position.
-    .replace(/(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key)[A-Za-z0-9_-]{0,64})(\s{0,8}[:=]\s{0,8}|\s+)\S+/gi,
+    .replace(/(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{0,64}(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|access[_-]?key)[A-Za-z0-9_-]{0,64})(\s{0,8}[:=]\s{0,8}|\s+(?!-))\S+/gi,
       "$1=•••")
     // --password value / --token=value
     .replace(/(--(?:password|passwd|token|secret|api[-_]?key)(?:=|\s+))\S+/gi, "$1•••")
     // curl -u user:pass
     .replace(/(\s-u\s+)[^\s:]{1,128}:\S+/g, "$1•••")
     // Attached short password flag (mysql -pSECRET).
-    .replace(/(^|\s)-p\S+/g, "$1-p•••");
+    .replace(/(^|\s)-p\S+/g, "$1-p•••")
+    // Header-style secret fields beyond Authorization.
+    .replace(/\b((?:x-api-key|api-key|x-auth-token|cookie|set-cookie)\s{0,8}[:=]\s{0,8})\S+/gi,
+      "$1•••")
+    // URL userinfo with no password part (https://TOKEN@host).
+    .replace(/(?<![A-Za-z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)[^\s/@]{16,256}(@)/g,
+      "$1•••$2")
+    // JWT and common API-key shapes.
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "•••")
+    .replace(/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,255}\b/g, "•••")
+    .replace(/\bAIza[A-Za-z0-9_-]{20,60}\b/g, "•••");
 }
 
 /** Masks exact known secret values (env values, snippet
@@ -232,6 +364,7 @@ const FINGERPRINT_RE = /^SHA256:[A-Za-z0-9+/]{43}$/;
 
 export function createBot({
   store, tg, ssh, setupCode, credKey, claimGate, probe,
+  pbkdf2Runner = null,
   sessionIdleMs = SESSION_IDLE_MS,
   sessionFlushMs = SESSION_FLUSH_MS,
   sessionBurstGapMs = SESSION_BURST_GAP_MS,
@@ -239,6 +372,9 @@ export function createBot({
   sessionReadyMs = SESSION_READY_MS,
   followMs = FOLLOW_MAX_MS,
   followFlushMs = FOLLOW_FLUSH_MS,
+  kiTimeoutMs = KI_TIMEOUT_MS,
+  kiQueueMs = 45000,
+  kiMaxQueued = 20,
 }) {
   let pendingKi = null; // { resolve, timer }
   let commandsEnsured = false;
@@ -259,18 +395,24 @@ export function createBot({
   const esc = escapeHtml;
   const T = (key, ...args) => translate(lang, key, ...args);
   const rtlOpts = () => ({ rtl: lang === "fa" });
+  // List separator follows the UI language: the Persian comma
+  // must not leak into English cards (round 40-21).
+  const listSep = () => (lang === "fa" ? "، " : ", ");
 
   async function loadLanguage() {
     try {
       lang = normalizeLang(await store.getLanguage());
-    } catch { lang = "fa"; }
+    } catch { /* keep the last known language on a transient
+               store failure instead of flipping to fa */ }
     return lang;
   }
 
   async function loadSettings() {
     try {
       settings = normalizeSettings(await store.getSettings());
-    } catch { settings = normalizeSettings(null); }
+    } catch { /* keep last known: resetting to defaults here
+               would let the next settings tap persist defaults
+               over the owner's real choices (round 40-29) */ }
     return settings;
   }
 
@@ -303,10 +445,25 @@ export function createBot({
     return T("rel_day", Math.round(hr / 24));
   }
 
+  // ASCII status markers only (owner rule: no colored emoji).
   function statusDot(server) {
-    if (server.last_status === 1 || server.last_status === true) return "🟢";
-    if (server.last_status === 0 || server.last_status === false) return "🔴";
-    return "⚪";
+    if (server.last_status === 1 || server.last_status === true) return "[ok]";
+    if (server.last_status === 0 || server.last_status === false) return "[!]";
+    return "[?]";
+  }
+
+  // Recently connected servers first at home. Ids only, capped;
+  // a stale id (deleted server) is ignored when sorting.
+  async function recentServerIds() {
+    try {
+      const raw = JSON.parse(await store.kvGet("recent_servers") ?? "[]");
+      return Array.isArray(raw) ? raw.filter((x) => typeof x === "string") : [];
+    } catch { return []; }
+  }
+  async function rememberRecent(serverId) {
+    const ids = [serverId,
+      ...(await recentServerIds()).filter((id) => id !== serverId)].slice(0, 10);
+    await store.kvSet("recent_servers", JSON.stringify(ids)).catch(() => {});
   }
 
   function tableHtml(rows) {
@@ -320,6 +477,21 @@ export function createBot({
         `<tr><td>${keyHtml ? k : esc(k)}</td><td>${mark}${v}</td></tr>`)
       .join("");
     return `<table>${trs}</table>`;
+  }
+
+  // Proper TeleRich table: header row + aligned columns.
+  function richTable(headers, rows) {
+    const mark = lang === "fa" ? "\u200f" : "";
+    const head = headers.map((h) => `<th>${esc(h)}</th>`).join("");
+    const body = rows.map((cells) => "<tr>" + cells.map((c, i) =>
+      `<td>${i ? mark : ""}${c}</td>`).join("") + "</tr>").join("");
+    return `<table><tr>${head}</tr>${body}</table>`;
+  }
+  function groupedTable(title, rows) {
+    if (!rows.length) return "";
+    return `<h3>${esc(title)}</h3>` + richTable(
+      [T("table_field"), T("table_value")],
+      rows.map(([k, v, keyHtml]) => [keyHtml ? k : esc(k), v]));
   }
 
   function durationText(ms) {
@@ -341,8 +513,13 @@ export function createBot({
     if (deletedUserMsgs.has(key)) return deletedUserMsgs.get(key);
     let ok = false;
     try { ok = await tg.deleteMessage(chatId, messageId); } catch { ok = false; }
-    if (deletedUserMsgs.size > 200) deletedUserMsgs.clear();
-    deletedUserMsgs.set(key, Boolean(ok));
+    // Cache only success: a failed delete (Telegram hiccup)
+    // must be retried by the next caller, not remembered as
+    // done while the secret message still sits in history.
+    if (ok) {
+      if (deletedUserMsgs.size > 200) deletedUserMsgs.clear();
+      deletedUserMsgs.set(key, true);
+    }
     return Boolean(ok);
   }
 
@@ -484,63 +661,260 @@ export function createBot({
 
   // ------------------------------------------------------------ menu
 
-  function mainKeyboard(servers) {
-    // Server selection is the only real choice here; everything else
-    // is a fixed command (/addserver, /help, ...).
-    if (servers.length === 0) return null;
-    return servers.map((s) => [{
-      text: T("server_button", statusDot(s), s.name),
-      callback_data: callbackData("srv", s.id),
-    }]);
+  // A server's actions live INSIDE its own expanded rich
+  // section as tappable commands. Telegram inline keyboards
+  // can only sit under the whole message, so server/action
+  // keyboard rows read as detached under the card (owner
+  // screenshot) and are gone; the keyboard carries only the
+  // home actions. The short code is a stable id prefix,
+  // lengthened only if two servers would collide.
+  function serverShortCode(server, all = []) {
+    const bare = String(server.id).replace(/[^a-z0-9]/gi, "").toLowerCase();
+    let len = 6;
+    while (len < bare.length && all.some((s) => s.id !== server.id
+        && String(s.id).replace(/[^a-z0-9]/gi, "").toLowerCase()
+          .startsWith(bare.slice(0, len)))) len += 4;
+    return bare.slice(0, len);
+  }
+  const SERVER_ACTIONS = [
+    ["c", "btn_connect"], ["s", "btn_p_status"],
+    ["f", "btn_p_files"], ["n", "btn_p_sessions"],
+    ["g", "btn_p_settings"], ["d", "btn_p_delete"],
+  ];
+  function serverActionsHtml(server, all = [], compact = false) {
+    const code = serverShortCode(server, all);
+    if (compact) {
+      return SERVER_ACTIONS.map(([letter]) => `/${letter}_${code}`).join(" ");
+    }
+    return SERVER_ACTIONS
+      .map(([letter, key]) => `${esc(T(key))} /${letter}_${code}`)
+      .join("<br>");
+  }
+  // Plain detail lines, not a table: a table inside a rich
+  // <details> section renders empty in Telegram (owner
+  // screenshot: expanded server, blank body).
+  function detailLines(server, fields = {}, checkedAt = null) {
+    return detailRows(server, fields, checkedAt)
+      .map(([k, v]) => `${esc(k)}: ${v}`).join("<br>");
   }
 
-  async function showMenu(chatId, messageId = null, note = "",
-      forceProbe = false, filter = "") {
-    const all = await store.listServers();
-    const servers = filter
-      ? all.filter((sv) => serverMatches(sv, filter)) : all;
-    await probeServers(servers, forceProbe);
-    const lines = [`<b>${T("menu_title")}</b>`];
-    if (note) lines.push(esc(note));
-    if (all.length === 0) {
-      lines.push(T("menu_empty"));
-      lines.push(T("menu_empty_hint"));
-    } else if (servers.length === 0) {
-      lines.push(T("servers_no_match"));
-    } else {
-      // Grouped by first tag only when tags exist, so the plain
-      // list keeps its exact old shape for untagged setups.
-      const grouped = servers.some((sv) => parseTags(sv.tags).length);
-      const groups = grouped
-        ? groupServers(servers) : [{ tag: null, servers }];
-      for (const group of groups) {
-        if (group.tag !== null) {
-          lines.push("");
-          lines.push(`<b>${esc(group.tag
-            ? T("menu_group", group.tag) : T("menu_untagged"))}</b>`);
-        }
-        for (const s of group.servers) {
-          lines.push("");
-          lines.push(`<b>${statusDot(s)} ${esc(s.name)}</b>`);
-          // With many servers the per-server table would overflow
-          // one message (50 servers is allowed); the pick buttons
-          // below still carry every server (round 15).
-          if (servers.length > 8) continue;
-          const tags = parseTags(s.tags);
-          lines.push(tableHtml([
-            [T("dash_status"),
-              s.last_status == null ? T("dash_unknown")
-                : s.last_status ? T("dash_online") : T("dash_offline")],
-            [T("dash_address"), `<code>${esc(s.host)}</code>`],
-            [T("dash_port"), String(s.port)],
-            ...(tags.length
-              ? [[T("dash_tags"), `<code>${esc(tags.join("، "))}</code>`]] : []),
-            [T("dash_last_check"), esc(relTime(s.last_checked_at))],
-          ]));
-        }
+  function mainKeyboard() {
+    return [
+      [
+        { text: T("btn_home_refresh"), callback_data: callbackData("refresh") },
+        { text: T("btn_home_search"), callback_data: callbackData("homesearch") },
+      ],
+      [
+        { text: T("btn_home_add"), callback_data: callbackData("add") },
+        { text: T("btn_home_import"), callback_data: callbackData("homeimport") },
+      ],
+    ];
+  }
+
+  // Full detail (idea A) for an expanded server: identity rows
+  // plus, when a summary is cached or freshly gathered, OS,
+  // kernel, uptime, load and RAM/disk usage bars.
+  function detailRows(server, fields = {}, checkedAt = null) {
+    const clean = (v) => esc(sanitizeText(v, 80));
+    const rows = [
+      [T("dash_status"),
+        `${statusDot(server)} ${server.last_status == null ? T("dash_unknown")
+          : server.last_status ? T("dash_online") : T("dash_offline")}`],
+      [T("dash_address"), `<code>${esc(server.host)}</code>`],
+      [T("dash_port"), String(server.port)],
+      [T("dash_user"), `<code>${esc(server.username)}</code>`],
+    ];
+    if (fields.os) rows.push([T("dash_os"), `<code>${clean(fields.os)}</code>`]);
+    const up = uptimeText(fields.uptime_sec);
+    if (up) rows.push([T("dash_uptime"), esc(up)]);
+    if (fields.load && /^[0-9. ]+$/.test(fields.load)) {
+      rows.push([T("dash_load"), `<code>${esc(fields.load)}</code>`]);
+    }
+    if (/^\d+$/.test(fields.cpu ?? "")) {
+      rows.push([T("dash_cpu"), esc(T("dash_cpu_cores", fields.cpu))]);
+    }
+    const memTotalKb = Number(fields.mem_total_kb);
+    const memAvailKb = Number(fields.mem_avail_kb);
+    if (memTotalKb > 0 && memAvailKb >= 0 && memAvailKb <= memTotalKb) {
+      const usedKb = memTotalKb - memAvailKb;
+      const pct = Math.round((usedKb / memTotalKb) * 100);
+      rows.push([T("dash_ram"), esc(
+        `${T("dash_used_of_pct", fmtKb(usedKb), fmtKb(memTotalKb), pct + "%")}`)]);
+    }
+    const diskTotalKb = Number(fields.disk_total_kb);
+    const diskUsedKb = Number(fields.disk_used_kb);
+    if (diskTotalKb > 0 && diskUsedKb >= 0) {
+      const pct = Math.min(100, Math.round((diskUsedKb / diskTotalKb) * 100));
+      rows.push([T("dash_disk"), esc(
+        `${T("dash_used_of_pct", fmtKb(diskUsedKb), fmtKb(diskTotalKb), pct + "%")}`)]);
+    }
+    const tags = parseTags(server.tags);
+    if (tags.length) {
+      rows.push([T("dash_tags"), `<code>${esc(tags.join(listSep()))}</code>`]);
+    }
+    const openHere = sessionsForServer(server.id);
+    if (openHere.length) {
+      rows.push([T("dash_sessions"), esc(openHere
+        .map((x) => `${T("session_number", x.number)}${x.keepAlive ? " ♾" : ""}`)
+        .join(listSep()))]);
+    }
+    rows.push([T("dash_last_check"),
+      esc(relTime(checkedAt ?? server.last_checked_at))]);
+    return rows;
+  }
+
+  // Summary fields for the expanded server: cache first, one
+  // fresh SSH gather when online and stale. Offline servers
+  // show whatever was last cached, never a blocking wait.
+  async function expandedFields(chatId, server, cacheOnly = false) {
+    const cached = await readSummaryCache(server.id);
+    if (cached && Date.now() - cached.at < SUMMARY_CACHE_MS) {
+      return { fields: cached.fields, at: cached.at };
+    }
+    // Viewing a profile never SSH-connects: cached detail only.
+    // The explicit Status button is the fresh SSH summary.
+    if (!cacheOnly && (server.last_status === 1 || server.last_status === true)) {
+      const fresh = await gatherSummary(chatId, server).catch(() => null);
+      if (fresh?.fields && Object.keys(fresh.fields).length) {
+        return { fields: fresh.fields, at: fresh.at ?? Date.now() };
       }
     }
-    await editOrSend(chatId, messageId, lines.join("\n"), mainKeyboard(servers));
+    return { fields: cached?.fields ?? {}, at: cached?.at ?? null };
+  }
+
+  // Profile card: one clean label/value table, real inline
+  // action buttons under it, back-home button. No command
+  // links, no ASCII bars, no separator clutter.
+  async function showProfile(chatId, messageId, server, note = "") {
+    await probeServers([server]);
+    const { fields, at } = await expandedFields(chatId, server, true);
+    const rows = detailRows(server, fields, at);
+    const sysLabels = new Set([T("dash_os"), T("dash_uptime"),
+      T("dash_load"), T("dash_cpu")]);
+    const usageLabels = new Set([T("dash_ram"), T("dash_disk"),
+      T("dash_tags"), T("dash_sessions"), T("dash_last_check")]);
+    const placeState = await store.getState().catch(() => null);
+    const placeOther = placeState?.step === "ready" &&
+        placeState.serverId && placeState.serverId !== server.id
+      ? await store.getServer(placeState.serverId).catch(() => null)
+      : null;
+    const placeLine = placeState?.step === "ready" &&
+        placeState.serverId === server.id
+      ? T("inside_place", esc(server.name))
+      : placeOther
+        ? T("profile_place_other", esc(placeOther.name))
+        : T("home_place");
+    const lines = [
+      `<h2>${statusDot(server)} ${esc(server.name)}</h2>`,
+      `<p><i>${placeLine}</i></p>`,
+      // A failed connect returns here with its error on top,
+      // never a dead-end message with no way back.
+      ...(note ? [note.includes("<pre>") ? note : `<p>${note}</p>`] : []),
+      groupedTable(T("profile_group_connection"),
+        rows.filter(([k]) => !sysLabels.has(k) && !usageLabels.has(k))),
+      groupedTable(T("profile_group_system"),
+        rows.filter(([k]) => sysLabels.has(k))),
+      groupedTable(T("profile_group_usage"),
+        rows.filter(([k]) => usageLabels.has(k))),
+    ].filter(Boolean);
+    if (server.last_status === 0 || server.last_status === false) {
+      lines.push(`<p><i>${T("profile_offline_hint")}</i></p>`);
+    }
+    const btn = (key, action) => ({
+      text: T(key), callback_data: callbackData(action, server.id),
+    });
+    await editOrSend(chatId, messageId, lines.join("\n"), [
+      [btn("btn_connect", "conn")],
+      [btn("btn_p_status", "pstatus"), btn("btn_p_files", "pfiles")],
+      [btn("btn_p_sessions", "psessions"),
+        btn("btn_p_settings", "psettings")],
+      [btn("btn_p_delete", "pdelete")],
+      [{ text: T("btn_back_home"), callback_data: callbackData("menu") }],
+    ]);
+  }
+
+  // Home: compact host list. One real button per server
+  // (name + online state); tapping it opens that server's
+  // profile card. Home actions stay at the bottom.
+  async function showMenu(chatId, messageId = null, note = "",
+      forceProbe = false, filter = "", page = 0) {
+    const all = await store.listServers();
+    const matched = filter
+      ? all.filter((sv) => serverMatches(sv, filter)) : all;
+    const recent = await recentServerIds();
+    const rank = (sv) => {
+      const i = recent.indexOf(sv.id);
+      return i === -1 ? recent.length : i;
+    };
+    const servers = [...matched].sort((a, b) => rank(a) - rank(b));
+    // Order + paginate first, then probe ONLY the visible page:
+    // a 50-server home must not fire 50 probes (and stall the
+    // card) for servers on pages nobody is looking at.
+    let ordered = servers;
+    if (servers.some((sv) => parseTags(sv.tags).length)) {
+      ordered = groupServers(servers).flatMap((g) => g.servers);
+    }
+    const PAGE = 15;
+    const pages = Math.max(1, Math.ceil(ordered.length / PAGE));
+    const cur = Math.min(Math.max(0, page), pages - 1);
+    const pageServers = ordered.slice(cur * PAGE, cur * PAGE + PAGE);
+    await probeServers(pageServers, forceProbe);
+    const placeState = await store.getState().catch(() => null);
+    const inside = placeState?.step === "ready" && placeState.serverId
+      ? all.find((sv) => sv.id === placeState.serverId) : null;
+    const online = servers.filter(
+      (sv) => sv.last_status === 1 || sv.last_status === true).length;
+    const offline = servers.filter(
+      (sv) => sv.last_status === 0 || sv.last_status === false).length;
+    // Rich home card: heading, place line, one clean counts
+    // table, separator, short hint. Buttons unchanged below.
+    const lines = [`<h2>⌂ ${T("home_title")}</h2>`,
+      `<p><i>${inside ? T("inside_place", esc(inside.name))
+        : T("home_place")}</i></p>`];
+    if (servers.length) {
+      lines.push(richTable(
+        [T("home_count_servers"), T("home_count_online"),
+          T("home_count_offline"), T("home_count_sessions")],
+        [[`<b>${filter ? `${servers.length}/${all.length}`
+          : servers.length}</b>`, `<b>${online}</b>`,
+          `<b>${offline}</b>`, `<b>${openSessions().length}</b>`]]));
+    }
+    if (note) lines.push(`<p>${esc(note)}</p>`);
+    if (filter) lines.push(`<p><i>${esc(T("home_filter", filter))}</i></p>`);
+    if (all.length === 0) {
+      lines.push(`<p>${T("menu_empty")}</p>`);
+      lines.push(`<p><i>${T("menu_empty_hint")}</i></p>`);
+    } else if (servers.length === 0) {
+      lines.push(`<p>${T("servers_no_match")}</p>`);
+    } else {
+      lines.push("<hr>", `<p><i>${T("home_hint")}</i></p>`);
+    }
+    // Tag groups stay as plain headers; buttons follow group
+    // order so a long list still scans cleanly. Many servers
+    // paginate (15/page) instead of a 50-button wall.
+    if (pageServers.some((sv) => parseTags(sv.tags).length)) {
+      for (const g of groupServers(pageServers)) {
+        lines.push(`<h3>${esc(g.tag
+          ? T("menu_group", g.tag) : T("menu_untagged"))}</h3>`);
+      }
+    }
+    if (pages > 1) lines.push(`<p><i>${T("home_page", cur + 1, pages)}</i></p>`);
+    const keyboard = pageServers.map((sv) => [{
+      text: `${statusDot(sv)} ${String(sv.name).slice(0, 40)} · ${
+        sv.last_status == null ? T("dash_unknown")
+          : sv.last_status ? T("dash_online") : T("dash_offline")}`,
+      callback_data: callbackData("prof", sv.id),
+    }]);
+    if (pages > 1) {
+      const nav = [];
+      if (cur > 0) nav.push({ text: T("btn_prev_page"),
+        callback_data: callbackData("homepage", cur - 1) });
+      if (cur < pages - 1) nav.push({ text: T("btn_next_page"),
+        callback_data: callbackData("homepage", cur + 1) });
+      keyboard.push(nav);
+    }
+    keyboard.push(...mainKeyboard());
+    await editOrSend(chatId, messageId, lines.join("\n"), keyboard);
   }
 
   // Current path at the top of dashboard/summary cards — just the
@@ -584,6 +958,25 @@ export function createBot({
         ...(body ? [bashPre(body)] : [])];
     }
     return [bashPre(header), ...(body ? [bashPre(body)] : [])];
+  }
+
+  // Long output arrives as a file, as before: one document
+  // with the previous simple one-sentence caption. Markdown
+  // output keeps its .md filename (caller) so Telegram
+  // previews it rendered when tapped.
+  async function sendLongOutput(chatId, {
+    body, firstEditId = null, fileName, fileMeta,
+  }) {
+    const caption = sliceCaptionHtml([fileMeta?.caption ?? "",
+      ...(fileMeta?.extra ?? [])].filter(Boolean).join("\n"));
+    const sent = await tg.sendDocument(chatId,
+      safeDocumentFilename(fileName),
+      new TextEncoder().encode(body), caption);
+    if (sent && firstEditId) {
+      try { await tg.deleteMessage(chatId, firstEditId); }
+      catch { /* gone */ }
+    }
+    return Boolean(sent);
   }
 
   // Static ASCII progress bar for transfer/multi progress cards.
@@ -637,33 +1030,6 @@ export function createBot({
 
   // ------------------------------------------------------------ dashboard
 
-  function dashboardHtml(server, note = "", jumpName = "") {
-    const lines = [`<b>${T("server_title", esc(server.name))}</b>`, pathLine(server.cwd)];
-    if (note) lines.push(esc(note));
-    const rows = [
-      [T("dash_status"), `${statusDot(server)} ${server.last_status == null ? T("dash_unknown") : server.last_status ? T("dash_online") : T("dash_offline")}`],
-      [T("dash_last_check"), esc(relTime(server.last_checked_at))],
-      [T("dash_address"), `<code>${esc(server.host)}</code>`],
-      [T("dash_port"), String(server.port)],
-      [T("dash_user"), `<code>${esc(server.username)}</code>`],
-    ];
-    const dashTags = parseTags(server.tags);
-    if (dashTags.length) {
-      rows.push([T("dash_tags"), `<code>${esc(dashTags.join("، "))}</code>`]);
-    }
-    if (server.jump_server_id) {
-      rows.push([T("dash_jump"), jumpName ? `<code>${esc(jumpName)}</code>` : esc(T("dash_unknown"))]);
-    }
-    const serverSessions = sessionsForServer(server.id);
-    if (serverSessions.length) {
-      rows.push([T("dash_sessions"), esc(serverSessions
-        .map((x) => `${T("session_number", x.number)}${x.keepAlive ? " ♾" : ""}`)
-        .join("، "))]);
-    }
-    lines.push(tableHtml(rows));
-    return lines.join("\n");
-  }
-
   function fmtKb(kb) {
     const n = Number(kb);
     if (!Number.isFinite(n) || n < 0) return null;
@@ -684,10 +1050,13 @@ export function createBot({
     return T("uptime_m", m);
   }
 
-  function summaryHtml(server, fields, note = "", errorText = "", checkedAt = null, jumpName = "") {
-    const lines = [`<b>${T("server_title", esc(server.name))}</b>`, pathLine(server.cwd)];
+  function summaryHtml(server, fields, note = "", errorText = "", checkedAt = null, jumpName = "", inside = false) {
+    const lines = [`<b>${T("server_title", esc(server.name))}</b>`,
+      inside ? T("inside_place", esc(server.name)) : T("home_place"), pathLine(server.cwd)];
     if (note) lines.push(esc(note));
-    if (errorText) lines.push(esc(T("info_error", errorText)));
+    if (errorText) lines.push(errorText.includes("<pre>")
+      ? `${esc(T("info_error", ""))}\n${errorText}`
+      : esc(T("info_error", errorText)));
     const rows = [
       [T("dash_status"), `${statusDot(server)} ${server.last_status == null ? T("dash_unknown") : server.last_status ? T("dash_online") : T("dash_offline")}`],
       [T("dash_last_check"), esc(relTime(checkedAt ?? server.last_checked_at))],
@@ -725,7 +1094,7 @@ export function createBot({
     );
     const summaryTags = parseTags(server.tags);
     if (summaryTags.length) {
-      rows.push([T("dash_tags"), `<code>${esc(summaryTags.join("، "))}</code>`]);
+      rows.push([T("dash_tags"), `<code>${esc(summaryTags.join(listSep()))}</code>`]);
     }
     if (server.jump_server_id) {
       rows.push([T("dash_jump"), jumpName ? `<code>${esc(jumpName)}</code>` : esc(T("dash_unknown"))]);
@@ -734,7 +1103,7 @@ export function createBot({
     if (serverSessions.length) {
       rows.push([T("dash_sessions"), esc(serverSessions
         .map((x) => `${T("session_number", x.number)}${x.keepAlive ? " ♾" : ""}`)
-        .join("، "))]);
+        .join(listSep()))]);
     }
     lines.push(tableHtml(rows));
     return lines.join("\n");
@@ -750,7 +1119,7 @@ export function createBot({
       const f = parseQuickStatus(stdout);
       if (!f) return null;
       const rows = [
-        [T("dash_status"), `🟢 ${T("dash_online")}`],
+        [T("dash_status"), `[ok] ${T("dash_online")}`],
       ];
       const up = uptimeText(f.uptimeSec);
       if (up) rows.push([T("dash_uptime"), esc(up)]);
@@ -852,7 +1221,7 @@ export function createBot({
         await store.setServerStatus(server.id, false, server.last_checked_at)
           .catch(() => {});
       }
-      return { fields: {}, errorText: sshErrorText(err) };
+      return { fields: {}, errorText: sshErrorHtml(err) };
     }
     await maybePin(server, cred, result);
     const fields = parseServerSummary(result?.stdout);
@@ -875,13 +1244,18 @@ export function createBot({
     return jump?.name ?? "";
   }
 
-  async function showServer(chatId, messageId, server, note = "") {
+  async function showServer(chatId, messageId, server, note = "", kb = null,
+      { fresh = true } = {}) {
     const jumpName = await jumpNameOf(server);
+    const st = await store.getState().catch(() => null);
+    const inside = st?.step === "ready" && st.serverId === server.id;
     const cached = await readSummaryCache(server.id);
-    if (cached && Date.now() - cached.at < SUMMARY_CACHE_MS) {
+    if (!fresh || (cached && Date.now() - cached.at < SUMMARY_CACHE_MS)) {
+      // Back/view: cached summary only, never an SSH connect.
       await editOrSend(chatId, messageId,
-        summaryHtml(server, cached.fields, note, "", cached.at, jumpName),
-        null);
+        summaryHtml(server, cached?.fields ?? {}, note, "",
+          cached?.at ?? null, jumpName, inside),
+        kb);
       return;
     }
     const reporter = progressReporter(chatId,
@@ -889,8 +1263,8 @@ export function createBot({
     await reporter.start();
     const { fields, errorText, at } = await gatherSummary(chatId, server);
     await reporter.final(
-      summaryHtml(server, fields, note, errorText, at ?? null, jumpName),
-      null, { card: true });
+      summaryHtml(server, fields, note, errorText, at ?? null, jumpName, inside),
+      kb, { card: true });
   }
 
   // Register the fixed commands once per version (idempotent), so
@@ -933,16 +1307,27 @@ export function createBot({
     ]]);
   }
 
-  async function setLanguage(chatId, messageId, next) {
+  async function setLanguage(chatId, messageId, next,
+      { preserveFlow = false } = {}) {
     lang = normalizeLang(next);
     await store.setLanguage(lang);
+    if (preserveFlow) {
+      // Mid-flow (wizard/danger/confirm): a menu render would
+      // overwrite the flow card while its state stayed armed,
+      // leaving live buttons on a card the owner can no longer
+      // see in context. Note only; the flow card stays
+      // (round 40-27).
+      await tg.sendRich(chatId, T("language_set"), null, rtlOpts());
+      return;
+    }
     await showMenu(chatId, messageId, T("language_set"));
   }
 
   // One personalisation card (/settings): current state on every
   // button, a live preview on top, taps edit this same message
   // and persist per owner. Buttons are real choices here.
-  async function showSettings(chatId, messageId = null) {
+  async function showSettings(chatId, messageId = null, backServerId = null) {
+    const backToken = backServerId ?? "home";
     const onOff = (v) => T(v ? "set_on" : "set_off");
     const previewHeader = composeHeader(settings, {
       user: "root", serverName: "server",
@@ -963,43 +1348,46 @@ export function createBot({
         T(settings.exitMode === "silent"
           ? "set_exit_silent" : "set_exit_always")],
     ];
-    const boolBtn = (key, labelKey) => [{
-      text: `${T(labelKey)}: ${onOff(settings[key])}`,
-      callback_data: callbackData("set", key, settings[key] ? "off" : "on"),
-    }];
     const nextTook = { 1: 3, 3: 10, 10: 1 }[settings.tookThresholdSec];
     const nextPlacement = {
       separate: "inside", inside: "above", above: "separate",
     }[settings.headerPlacement];
+    // Two toggles per row with short labels so the whole
+    // keyboard (back at the bottom) fits without scrolling.
+    const boolBtn = (key, labelKey) => ({
+      text: `${T(labelKey)}: ${onOff(settings[key])}`,
+      callback_data: callbackData("set", key, settings[key] ? "off" : "on", backToken),
+    });
     const keyboard = [
       [{
-        text: `${T("set_header")}: ${T(settings.headerStyle === "prompt"
-          ? "set_header_prompt" : "set_header_path")}`,
+        text: `${T("btn_set_header")}: ${T(settings.headerStyle === "prompt"
+          ? "btn_set_header_prompt" : "btn_set_header_path")}`,
         callback_data: callbackData("set", "headerStyle",
-          settings.headerStyle === "prompt" ? "path" : "prompt"),
-      }],
-      [{
-        text: `${T("set_placement")}: ` +
-          T(`set_placement_${settings.headerPlacement}`),
+          settings.headerStyle === "prompt" ? "path" : "prompt", backToken),
+      }, {
+        text: `${T("btn_set_placement")}: ` +
+          T(`btn_set_placement_${settings.headerPlacement}`),
         callback_data: callbackData(
-          "set", "headerPlacement", nextPlacement),
+          "set", "headerPlacement", nextPlacement, backToken),
       }],
-      boolBtn("git", "set_git"),
-      boolBtn("clock", "set_clock"),
-      boolBtn("jobs", "set_jobs"),
-      boolBtn("shorten", "set_shorten"),
-      boolBtn("separator", "set_separator"),
-      [{
-        text: `${T("set_exit")}: ${T(settings.exitMode === "silent"
-          ? "set_exit_silent" : "set_exit_always")}`,
+      [boolBtn("git", "btn_set_git"), boolBtn("clock", "btn_set_clock")],
+      [boolBtn("jobs", "btn_set_jobs"),
+        boolBtn("shorten", "btn_set_shorten")],
+      [boolBtn("separator", "btn_set_separator"), {
+        text: `${T("btn_set_exit")}: ${T(settings.exitMode === "silent"
+          ? "btn_set_exit_silent" : "btn_set_exit_always")}`,
         callback_data: callbackData("set", "exitMode",
-          settings.exitMode === "silent" ? "always" : "silent"),
+          settings.exitMode === "silent" ? "always" : "silent", backToken),
       }],
       [{
-        text: T("set_took", settings.tookThresholdSec),
+        text: T("btn_set_took", settings.tookThresholdSec),
         callback_data: callbackData(
-          "set", "tookThresholdSec", String(nextTook)),
+          "set", "tookThresholdSec", String(nextTook), backToken),
       }],
+      [backServerId
+        ? { text: T("btn_back_profile"),
+            callback_data: callbackData("prof", backServerId) }
+        : { text: T("btn_back_home"), callback_data: callbackData("menu") }],
     ];
     const html = [
       `<b>${T("settings_title")}</b>`,
@@ -1043,9 +1431,17 @@ export function createBot({
   // overwriting each other — an answer typed for one server must
   // never be delivered to another server's prompt.
   let kiChain = Promise.resolve();
+  let kiQueued = 0;
   function onKeyboardInteractive(chatId, label) {
     let rounds = 0;
-    const run = async (prompts) => {
+    const run = async (prompts, queuedAt) => {
+      // A prompt that waited in the queue behind other servers'
+      // prompts belongs to a handshake that has long timed out:
+      // asking now would consume (and delete) an answer typed
+      // for a dead or different prompt (round 40-31).
+      if (Date.now() - queuedAt > kiQueueMs) {
+        throw new Error("keyboard-interactive prompt expired in queue");
+      }
       rounds += 1;
       if (rounds > 5 || prompts.length > 3) {
         throw new Error("too many keyboard-interactive prompts");
@@ -1068,7 +1464,7 @@ export function createBot({
             // owner's next message.
             if (pendingKi === entry) pendingKi = null;
             resolve(null);
-          }, KI_TIMEOUT_MS);
+          }, kiTimeoutMs);
           pendingKi = entry;
         });
         // The prompt is useless once answered; remove it.
@@ -1081,7 +1477,14 @@ export function createBot({
       return answers;
     };
     return (prompts) => {
-      const queued = kiChain.then(() => run(prompts));
+      if (kiQueued >= kiMaxQueued) {
+        return Promise.reject(
+          new Error("too many keyboard-interactive prompts queued"));
+      }
+      kiQueued += 1;
+      const queuedAt = Date.now();
+      const queued = kiChain.then(() => run(prompts, queuedAt))
+        .finally(() => { kiQueued -= 1; });
       kiChain = queued.catch(() => {});
       return queued;
     };
@@ -1093,7 +1496,26 @@ export function createBot({
       return T("err_timeout");
     }
     if (err?.name === "ConnectionError") return T("err_connection");
-    return T("err_generic");
+    // Protocol/generic failures carry the library's own short
+    // reason (algorithm mismatch, server disconnect, channel
+    // refused...) so the owner can tell them apart instead of
+    // one opaque "failed". The message never holds credentials;
+    // it is capped and escaped by callers.
+    const detail = String(err?.message ?? "")
+      .replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 160);
+    const base = err?.name === "ProtocolError"
+      ? T("err_protocol") : T("err_generic");
+    return detail ? `${base} (${detail})` : base;
+  }
+
+  // Same error for rich cards: the detail (incl. any internal
+  // reference) sits in a code frame so the owner can tap-copy
+  // it exactly instead of retyping from a screenshot.
+  function sshErrorHtml(err) {
+    const text = sshErrorText(err);
+    const m = text.match(/^(.*) \((.*)\)$/s);
+    if (!m) return esc(text);
+    return `${esc(m[1])}\n<pre><code>${esc(m[2])}</code></pre>`;
   }
 
   /** Decrypts a server credential and attaches its jump host
@@ -1202,7 +1624,7 @@ export function createBot({
       const rows = await store.listEnv(server.id);
       const vars = [];
       for (const row of rows) {
-        if (!ENV_NAME_RE.test(row.name ?? "")) continue;
+        if (!isSafeEnvName(row.name ?? "")) continue;
         const saved = await decryptJson(row.value_enc, credKey, `env:${row.id}`);
         if (saved && validEnvValue(saved.value)) {
           vars.push({ name: row.name, value: saved.value });
@@ -1416,13 +1838,14 @@ export function createBot({
     finally { sess.gitFetching = false; }
   }
 
-  function cleanSessionDisplay(sess) {
+  function cleanSessionDisplay(sess, { full = false } = {}) {
     // A flooding buffer can hold 512k chars between long-output
     // files; the card only ever shows the tail, so clean only
     // the tail instead of splitting the whole buffer per flush
-    // (round 17). The full buffer still goes to the file.
-    const raw = sess.buffer.length > 12000
-      ? sess.buffer.slice(-12000) : sess.buffer;
+    // (round 17). The full buffer still goes to the file; a
+    // markdown document needs the whole cleaned text.
+    const raw = (!full && sess.buffer.length > 12000
+      ? sess.buffer.slice(-12000) : sess.buffer).replace(/\r/g, "");
     let lines = raw.replace(/\n$/, "").split("\n");
     // Drop prompt-only lines; the path header already shows cwd.
     lines = lines.filter((line) =>
@@ -1446,13 +1869,32 @@ export function createBot({
     while (first < lines.length && !lines[first].trim()) first += 1;
     let last = lines.length;
     while (last > first && !lines[last - 1].trim()) last -= 1;
-    return lines.slice(first, last).join("\n");
+    // Newline-printed progress phases collapse to their final
+    // line too (CR redraws already collapsed in the buffer).
+    return collapseProgressLines(lines.slice(first, last).join("\n"));
   }
 
   function sessionHtml(sess) {
-    const clean = cleanSessionDisplay(sess)
-      .split(sess.markerToken).join("•••")
-      .slice(-(LONG_OUTPUT_CHARS + 500));
+    let display = cleanSessionDisplay(sess);
+    // Live progress (apt-like): while the command runs, the one
+    // waiting card shows the recent real lines plus the latest
+    // progress line/bar — never hundreds of percentage redraws.
+    // The final flush (pending cleared by the marker) renders
+    // the full clean output with the exit line in the same card.
+    if (sess.pending && !sess.closing) {
+      const progress = latestProgress(display);
+      if (progress) {
+        const real = display.split("\n")
+          .filter((l) => l.trim() && l.trim() !== progress.line)
+          .slice(-8);
+        const bar = progress.percent === null ? progress.line
+          : `${progressBar(progress.percent, 16)}\n${progress.line}`;
+        display = [...real, bar].join("\n");
+      }
+    }
+    const clean = fitEscaped(
+      display.split(sess.markerToken).join("•••"),
+      LONG_OUTPUT_CHARS + 200, { tail: true });
     const body = clean ||
       (sess.lastExit ? T("no_output")
         : sess.notice && sess.closing ? "" : T("session_waiting"));
@@ -1512,10 +1954,22 @@ export function createBot({
 
   function scheduleSessionFlush(sess) {
     if (sess.flushTimer) return;
+    // Live progress edits are throttled: apt redraws many times
+    // a second, and Telegram edit limits would drop the final
+    // card. The marker/final flush bypasses this (flushSession
+    // is called directly there via burst end / close).
+    let delay = sessionFlushMs;
+    if (sess.pending && sess.progressShown && sess.outputMessageId &&
+        sess.lastCardEditAt) {
+      const since = Date.now() - sess.lastCardEditAt;
+      if (since < SESSION_PROGRESS_EDIT_MS) {
+        delay = Math.max(delay, SESSION_PROGRESS_EDIT_MS - since);
+      }
+    }
     sess.flushTimer = setTimeout(() => {
       sess.flushTimer = null;
       flushSession(sess).catch(() => {});
-    }, sessionFlushMs);
+    }, delay);
     sess.flushTimer.unref?.();
   }
 
@@ -1524,7 +1978,8 @@ export function createBot({
     sess.burstTimer = setTimeout(() => {
       sess.burstTimer = null;
       flushSession(sess, { forceFinal: !sess.pending }).then(async () => {
-        if (!sess.closing && sess.burstActive && !sess.pending) {
+        if (!sess.closing && sess.burstActive && !sess.pending &&
+            !sess.fileFailed && !sess.buffer) {
           sess.burstActive = false;
           sess.buffer = "";
           sess.outputMessageId = null;
@@ -1540,62 +1995,104 @@ export function createBot({
 
   function flushSession(sess, { forceFinal = false } = {}) {
     sess.flushChain = sess.flushChain.then(async () => {
-      if (!sess.dirty && sess.buffer.length <= LONG_OUTPUT_CHARS &&
-          !forceFinal) return;
-      if (sess.buffer.length > LONG_OUTPUT_CHARS &&
-          (sess.closing || Date.now() - (sess.lastFileAt || 0) >=
+      // Escape-dense output (2000 "&") fits the raw cap but not
+      // the card: the file trigger is the ESCAPED length, or
+      // fitEscaped silently truncates it in the card.
+      const needsFile = sess.buffer.length > LONG_OUTPUT_CHARS ||
+        fitEscaped(sess.buffer, LONG_OUTPUT_CHARS).length <
+          sess.buffer.length;
+      if (!sess.dirty && !needsFile && !forceFinal) return;
+      // After long output was delivered, a burst-end flush must
+      // not add an extra "No output" card.
+      if (forceFinal && !sess.dirty && !sess.buffer &&
+          !sess.outputMessageId) return;
+      if (needsFile &&
+          !(sess.pending && !sess.closing &&
+            sess.buffer.length <= SESSION_LIVE_MAX_CHARS &&
+            !forceFinal) &&
+          (sess.closing || sess.fileFailed ||
+            Date.now() - (sess.lastFileAt || 0) >=
             SESSION_FILE_MIN_INTERVAL_MS)) {
+        // Snapshot: output arriving while the file sends is a
+        // second burst and must survive this flush.
+        const snapshot = sess.buffer;
+        const snapshotEcho = sess.echoCommand;
+        const snapshotExit = sess.lastExit;
         sess.lastFileAt = Date.now();
         const slug = sess.serverName
           .replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "server";
         const stamp = new Date().toISOString().slice(0, 19)
           .replaceAll(":", "").replace("T", "-");
-        const caption = [
-          T("session_output_file_caption", sess.number,
-            esc(sess.serverName), esc(sess.cwd)),
+        const mdFile = snapshotExit?.code === 0
+          ? exactCatMarkdownFile(snapshotEcho) : null;
+        const fileMeta = {
+          caption: T("session_output_file_caption",
+            sess.number, esc(sess.serverName), esc(sess.cwd)),
+          extra: [
+            ...(sess.notice ? [esc(sess.notice)] : []),
+            ...(sess.lastExit &&
+                exitText(sess.lastExit.code, sess.lastExit.ms)
+              ? [`<code>${esc(exitText(
+                  sess.lastExit.code, sess.lastExit.ms))}</code>`]
+              : []),
+          ],
+        };
+        const tail = [
           ...(sess.notice ? [esc(sess.notice)] : []),
           ...(sess.lastExit &&
-              exitText(sess.lastExit.code, sess.lastExit.ms)
-            ? [exitText(sess.lastExit.code, sess.lastExit.ms)]
+              exitHtml(sess.lastExit.code, sess.lastExit.ms)
+            ? [exitHtml(sess.lastExit.code, sess.lastExit.ms)]
             : []),
-        ].join("\n");
-        const sent = await tg.sendDocument(
-          sess.chatId, `session${sess.number}-${slug}-${stamp}.txt`,
-          new TextEncoder().encode(
-            sess.buffer.split(sess.markerToken).join("•••")),
-          caption,
-        );
-        if (sent) {
-          // Long output is the file only: the waiting/output card
-          // it replaces is deleted, no explanation card remains.
-          if (sess.outputMessageId) {
-            try {
-              await tg.deleteMessage(sess.chatId, sess.outputMessageId);
-            } catch { /* already gone */ }
-          }
-        } else {
+        ];
+        const sent = await sendLongOutput(sess.chatId, {
+          body: mdFile
+            ? cleanSessionDisplay(
+                { ...sess, buffer: snapshot, echoCommand: snapshotEcho },
+                { full: true })
+              .split(sess.markerToken).join("•••")
+            : collapseProgressLines(snapshot.replace(/\r/g, ""))
+              .split(sess.markerToken).join("•••"),
+          firstEditId: sess.outputMessageId,
+          fileName: mdFile ??
+            `session${sess.number}-${slug}-${stamp}.txt`,
+          fileMeta,
+        });
+        // Drop only the snapshot; anything appended meanwhile
+        // stays for its own flush.
+        const rest = sess.buffer.startsWith(snapshot)
+          ? sess.buffer.slice(snapshot.length) : sess.buffer;
+        if (!sent) {
+          // Retain + retry: clearing here lost the whole burst
+          // on one Telegram hiccup. One bounded retry timer;
+          // burst-end must not wipe the retained buffer.
+          sess.buffer = snapshot + rest;
+          sess.fileFailed = true;
+          sess.dirty = true;
+          sess.burstActive = true;
           const html = [
             sessionHeader(sess),
             T("output_file_failed"),
-            ...(sess.notice ? [esc(sess.notice)] : []),
-            ...(sess.lastExit &&
-                exitHtml(sess.lastExit.code, sess.lastExit.ms)
-              ? [exitHtml(sess.lastExit.code, sess.lastExit.ms)]
-              : []),
+            ...tail,
           ].join("\n");
-          if (sess.outputMessageId) {
-            await tg.editRich(sess.chatId, sess.outputMessageId, html, null, rtlOpts());
-          } else {
-            const card = await tg.sendRich(sess.chatId, html, null, rtlOpts());
-            sess.outputMessageId = card?.message_id ?? null;
+          const card = await tg.sendRich(sess.chatId, html, null, rtlOpts());
+          sess.outputMessageId = card?.message_id ?? null;
+          if (!sess.fileRetryTimer && !sess.closing) {
+            sess.fileRetryTimer = setTimeout(() => {
+              sess.fileRetryTimer = null;
+              flushSession(sess, { forceFinal: true }).catch(() => {});
+            }, 3000);
+            sess.fileRetryTimer.unref?.();
           }
+          return;
         }
-        sess.buffer = "";
-        if (sent) sess.outputMessageId = null;
+        sess.fileFailed = false;
+        sess.buffer = rest;
+        sess.outputMessageId = null;
         sess.placeholder = false;
         sess.notice = null;
-        sess.burstActive = false;
-        sess.dirty = false;
+        sess.burstActive = Boolean(rest);
+        sess.dirty = Boolean(rest);
+        if (rest) scheduleSessionFlush(sess);
         return;
       }
       const html = sessionHtml(sess);
@@ -1615,6 +2112,9 @@ export function createBot({
       // orphaning it and sending a second card.
       sess.placeholder = !sess.closing && !sess.lastExit &&
         !cleanSessionDisplay(sess);
+      sess.lastCardEditAt = Date.now();
+      sess.progressShown = Boolean(sess.pending &&
+        latestProgress(cleanSessionDisplay(sess)));
       sess.dirty = false;
       // The output card is no longer an ephemeral tracked card:
       // a later confirm/menu must never edit over session output
@@ -1758,13 +2258,19 @@ export function createBot({
     const marker = sess.markerSeen;
     sess.buffer = appendTerminalText(sess.buffer, text);
     if (text) {
-      sess.transcript = (sess.transcript ?? "") + text;
+      // Transcript gets the rendered text too: CR progress
+      // redraws collapse instead of archiving every percentage.
+      sess.transcript = appendTerminalText(sess.transcript ?? "", text);
       if (sess.transcript.length > 400000) {
         sess.transcript = sess.transcript.slice(-200000);
       }
     }
     if (sess.buffer.length > SESSION_MAX_BUFFER_CHARS) {
-      sess.buffer = sess.buffer.slice(-SESSION_MAX_BUFFER_CHARS);
+      // Trim with hysteresis: slicing back to the cap on every
+      // small chunk copies ~512k per chunk under a flood
+      // (round 40-8); dropping to cap-64k amortises it.
+      sess.buffer = sess.buffer.slice(
+        -(SESSION_MAX_BUFFER_CHARS - 65536));
     }
     const promptPath = parsePromptPath(sess.buffer.slice(-2000));
     if (marker) {
@@ -1821,6 +2327,18 @@ export function createBot({
     if (sess.sudoPending && /password/i.test(text) &&
         SUDO_PROMPT_RE.test(sess.buffer.slice(-200))) {
       sess.sudoPending = false;
+      if (!isUsableSudoPassword(sess.sudoPassword)) {
+        // Never type a multiline stored password into the shell:
+        // cancel sudo and continue as the normal user.
+        sess.sudoPassword = null;
+        writeSession(sess, "\x03")
+          .then(() => writeSession(sess, markerSetupCommand(sess)))
+          .catch(() => {});
+        tg.sendRich(sess.chatId,
+          T("sudo_password_wrong", esc(sess.serverName)),
+          null, rtlOpts()).catch(() => {});
+        return;
+      }
       sess.sudoFed = true;
       const pw = sess.sudoPassword;
       writeSession(sess, pw + "\n")
@@ -1904,7 +2422,7 @@ export function createBot({
     }
     await persistSessionMeta().catch(() => {});
     for (const key of ["idleTimer", "flushTimer", "burstTimer",
-                       "sudoTimer", "readyTimer"]) {
+                       "sudoTimer", "readyTimer", "fileRetryTimer"]) {
       if (sess[key]) clearTimeout(sess[key]);
       sess[key] = null;
     }
@@ -1971,7 +2489,8 @@ export function createBot({
       }
     }
     if (sessions.size >= sessionMax) {
-      await editOrSend(chatId, null, T("session_cap", sessionMax), null);
+      await showProfile(chatId, null, server,
+        esc(T("session_cap", sessionMax)));
       return null;
     }
     const cred = await getCred(chatId, server);
@@ -1995,19 +2514,21 @@ export function createBot({
     } catch (err) {
       if ((err instanceof HostKeyChanged || err?.name === "HostKeyChanged") &&
           err.hop === "jump") {
-        await reporter.final(
-          T("jump_hostkey_changed", esc(cred.jump?.name ?? "")),
-          null, { card: false });
+        const id = await reporter.settle();
+        await showProfile(chatId, id, server,
+          T("jump_hostkey_changed", esc(cred.jump?.name ?? "")));
         return null;
       }
       if (err instanceof HostKeyChanged || err?.name === "HostKeyChanged") {
+        const hkNonce = newId();
         await store.setState({
           step: "hostkey_confirm",
           serverId: server.id,
+          nonce: hkNonce,
           fingerprint: err.fingerprint,
           command_enc: await encryptJson(
             { kind: "session", slot: number, keepAlive, forceNew },
-            credKey, "hostkey"),
+            credKey, `hostkey:${hkNonce}`),
           ts: Date.now(),
         });
         const html = [
@@ -2020,7 +2541,7 @@ export function createBot({
           T("hostkey_hint"),
         ].join("\n");
         await reporter.final(html, [[
-          { text: T("btn_confirm_continue"), callback_data: callbackData("hkok", server.id) },
+          { text: T("btn_confirm_continue"), callback_data: callbackData("hkok", hkNonce) },
           { text: T("btn_cancel"), callback_data: callbackData("srv", server.id) },
         ]], { card: true });
         return null;
@@ -2028,11 +2549,14 @@ export function createBot({
       if (err?.name === "ConnectionError" || err?.name === "TimeoutError") {
         await store.setServerStatus(server.id, false, Date.now()).catch(() => {});
       }
-      const html = [
+      // Failed connect: back to this server's profile with the
+      // error on top (retry/status/files/delete all one tap),
+      // never a dead-end card.
+      const id = await reporter.settle();
+      await showProfile(chatId, id, server, [
         T("session_failed", esc(server.name)),
-        esc(sshErrorText(err)),
-      ].join("\n");
-      await reporter.final(html, null, { card: false });
+        sshErrorHtml(err),
+      ].join("<br>"));
       return null;
     }
     await maybePin(server, cred, handle);
@@ -2088,7 +2612,11 @@ export function createBot({
       markerKnown: false,
       markerSeen: null,
       transcript: "",
-      maskValues: [],
+      // The sudo password stays a mask value for the whole
+      // session even after markSessionReady clears the feed copy:
+      // if the server echoes it later, output/transcript must
+      // still mask it exactly (round 40-36).
+      maskValues: cred.sudoPassword ? [cred.sudoPassword] : [],
       ctrlCAt: null,
       createdAt: Date.now(),
       lastActivity: Date.now(),
@@ -2120,7 +2648,10 @@ export function createBot({
     const [envVars, startupCommands] = await Promise.all([
       loadEnvVars(server), loadStartup(server),
     ]);
-    sess.maskValues = envVars.map((v) => v.value).filter(Boolean);
+    sess.maskValues = [...new Set([
+      ...sess.maskValues,
+      ...envVars.map((v) => v.value).filter(Boolean),
+    ])];
     // Typed input (including a mux attach) waits for these writes
     // to be queued: without this, a command sent the moment the
     // handshake finished could be written between the env line
@@ -2197,20 +2728,23 @@ export function createBot({
       serverId: server.id,
       nonce,
       command_enc: await encryptJson(
-        { command, labelKey: "command", ...extra }, credKey, "danger"),
+        { command, labelKey: "command", ...extra }, credKey,
+        `danger:${nonce}`),
       ts: Date.now(),
     };
     await store.setState(dangerState);
     // Masked like the runOnServer danger card: no second
     // persistent copy of a credential in chat.
     let shown = maskSecrets(command);
-    if (shown.length > 3000) {
-      await tg.sendDocument(
+    let dangerFileFailed = false;
+    if (fitEscaped(shown, 3000).length < shown.length) {
+      const sentFile = await tg.sendDocument(
         chatId, "dangerous-command.txt",
         new TextEncoder().encode(shown),
         T("danger_file_caption", esc(server.name)),
       );
-      shown = shown.slice(0, 3000) + "\n" + T("danger_truncated");
+      dangerFileFailed = !sentFile;
+      shown = fitEscaped(shown, 3000) + "\n" + T("danger_truncated");
     }
     const html = [
       `<b>${T("danger_title")}</b>`,
@@ -2218,16 +2752,20 @@ export function createBot({
         ? T("multi_danger_body", extra.multiNames.length)
         : T("danger_body", esc(server.name)),
       ...(extra.multiNames
-        ? [extra.multiNames.map((n) => esc(n)).join("، ")] : []),
+        ? [extra.multiNames.map((n) => esc(n)).join(listSep())] : []),
       ...(extra.note ? [esc(extra.note)] : []),
       ...(extra.sessionNumber
         ? [`${esc(T("session_number", extra.sessionNumber))} · ` +
            `<code>${esc(extra.cwd ?? "")}</code>`]
         : []),
       bashPre(shown),
+      ...(dangerFileFailed ? [T("danger_file_failed")] : []),
       T("danger_hint"),
     ].join("\n");
-    const kb = [[
+    // No full command seen = no run button (cancel only).
+    const kb = dangerFileFailed ? [[
+      { text: T("btn_no_cancel"), callback_data: callbackData("dangercancel", nonce) },
+    ]] : [[
       { text: T("btn_run_anyway"), callback_data: callbackData("dangerok", nonce) },
       { text: T("btn_no_cancel"), callback_data: callbackData("dangercancel", nonce) },
     ]];
@@ -2315,6 +2853,27 @@ export function createBot({
   async function sendTypedInner(chatId, sess, text,
       { confirmed = false, reuseMessageId = null } = {}) {
     if (!sess || sess.closing) return false;
+    if (!confirmed) {
+      // A line already queued in this session's input chain when
+      // a dangerous confirmation was raised must not slip past
+      // it and change the shell context (su, vim, cd) before the
+      // owner taps run/cancel (round 40-9). Mirror the queued
+      // typed-during-danger path: cancel the confirmation and
+      // discard this line; the owner resends what they mean.
+      const pendingState = await store.getState().catch(() => null);
+      if (pendingState?.step === "danger_confirm") {
+        if (pendingState.confirmMessageId) {
+          try {
+            await tg.deleteMessage(chatId, pendingState.confirmMessageId);
+          } catch { /* gone */ }
+        }
+        await store.setState(pendingState.serverId
+          ? { step: "ready", serverId: pendingState.serverId } : null);
+        await editOrSend(chatId, null,
+          T("confirm_cancelled_short"), null).catch(() => {});
+        return true;
+      }
+    }
     const multiLine = text.includes("\n");
     const interactive = !multiLine && sess.pending && !sess.atPrompt &&
       isInteractiveCommand(sess.pending.command);
@@ -2374,7 +2933,7 @@ export function createBot({
     return writeSession(sess, text + "\n");
   }
 
-  async function showSessions(chatId, messageId = null) {
+  async function showSessions(chatId, messageId = null, backServerId = null) {
     await loadSessionMeta();
     const list = openSessions();
     const lines = [`<b>${T("sessions_title")}</b>`];
@@ -2408,8 +2967,11 @@ export function createBot({
           callback_data: callbackData("sessclose", sess.uid) },
       ]);
     }
-    await editOrSend(chatId, messageId, lines.join("\n"),
-      rows.length ? rows : null);
+    rows.push([backServerId
+      ? { text: T("btn_back_profile"),
+          callback_data: callbackData("prof", backServerId) }
+      : { text: T("btn_back_home"), callback_data: callbackData("menu") }]);
+    await editOrSend(chatId, messageId, lines.join("\n"), rows);
   }
 
 
@@ -2443,7 +3005,8 @@ export function createBot({
         serverId: server.id,
         nonce,
         command_enc: await encryptJson(
-          { command, labelKey, recordLast, maskValues }, credKey, "danger"),
+          { command, labelKey, recordLast, maskValues }, credKey,
+          `danger:${nonce}`),
         ts: Date.now(),
       });
       // The card (and the long-command file) shows the command
@@ -2451,26 +3014,33 @@ export function createBot({
       // masking loses no decision information, and the card must
       // not become a second persistent copy of a credential.
       let shown = maskExact(command);
-      if (shown.length > 3000) {
+      let dangerFileFailed = false;
+      if (fitEscaped(shown, 3000).length < shown.length) {
         // Never ask confirmation for a command the owner cannot
-        // fully see: the whole command goes as a file first.
-        await tg.sendDocument(
+        // fully see: the whole command goes as a file first,
+        // and if that file fails there is no run button.
+        const sentFile = await tg.sendDocument(
           chatId, "dangerous-command.txt",
           new TextEncoder().encode(shown),
           T("danger_file_caption", esc(server.name)),
         );
-        shown = shown.slice(0, 3000) + "\n" + T("danger_truncated");
+        dangerFileFailed = !sentFile;
+        shown = fitEscaped(shown, 3000) + "\n" + T("danger_truncated");
       }
       const html = [
         `<b>${T("danger_title")}</b>`,
         T("danger_body", esc(server.name)),
         bashPre(shown),
+        ...(dangerFileFailed ? [T("danger_file_failed")] : []),
         T("danger_hint"),
       ].join("\n");
-      await editOrSend(chatId, editMessageId, html, [[
-        { text: T("btn_run_anyway"), callback_data: callbackData("dangerok", nonce) },
-        { text: T("btn_no_cancel"), callback_data: callbackData("dangercancel", nonce) },
-      ]]);
+      await editOrSend(chatId, editMessageId, html,
+        dangerFileFailed ? [[
+          { text: T("btn_no_cancel"), callback_data: callbackData("dangercancel", nonce) },
+        ]] : [[
+          { text: T("btn_run_anyway"), callback_data: callbackData("dangerok", nonce) },
+          { text: T("btn_no_cancel"), callback_data: callbackData("dangercancel", nonce) },
+        ]]);
       return null;
     }
 
@@ -2520,9 +3090,11 @@ export function createBot({
         return null;
       }
       if (err instanceof HostKeyChanged || err?.name === "HostKeyChanged") {
+        const hkNonce = newId();
         await store.setState({
           step: "hostkey_confirm",
           serverId: server.id,
+          nonce: hkNonce,
           fingerprint: err.fingerprint,
           // recordLast/maskValues ride along: a snippet-variable
           // run confirmed after a host-key change must keep its
@@ -2530,7 +3102,7 @@ export function createBot({
           // command (with the value) in history/last (round 10).
           command_enc: await encryptJson(
             { command, labelKey, recordLast, maskValues },
-            credKey, "hostkey"),
+            credKey, `hostkey:${hkNonce}`),
           ts: Date.now(),
         });
         const html = [
@@ -2543,7 +3115,7 @@ export function createBot({
           T("hostkey_hint"),
         ].join("\n");
         const hostkeyKb = [[
-          { text: T("btn_confirm_continue"), callback_data: callbackData("hkok", server.id) },
+          { text: T("btn_confirm_continue"), callback_data: callbackData("hkok", hkNonce) },
           { text: T("btn_cancel"), callback_data: callbackData("srv", server.id) },
         ]];
         if (reporter) {
@@ -2562,7 +3134,7 @@ export function createBot({
           outputHeader(server),
           err.hop === "jump"
             ? T("jump_failed", esc(cred.jump?.name ?? ""))
-            : esc(sshErrorText(err)),
+            : sshErrorHtml(err),
           T("attempt_duration", durationText(ms)),
         ].join("\n");
         await reporter.final(html, null, { card: false });
@@ -2644,26 +3216,28 @@ export function createBot({
       }
     }
 
-    if (body.length > LONG_OUTPUT_CHARS) {
+    if (body.length > LONG_OUTPUT_CHARS ||
+        fitEscaped(body, LONG_OUTPUT_CHARS).length < body.length) {
       const slug = server.name.replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "server";
       const stamp = new Date().toISOString().slice(0, 19).replaceAll(":", "").replace("T", "-");
       const filename = `output-${slug}-${stamp}.txt`;
       const fileText = body + (truncated ? `\n${T("output_truncated_note")}\n` : "");
       const captionLine = exitText(result.code, ms);
-      const sent = await tg.sendDocument(
-        chatId, filename, new TextEncoder().encode(fileText),
-        T("output_file_caption_short", esc(title), esc(server.name)) +
-          (captionLine ? `\n${captionLine}` : ""),
-      );
-      if (sent) {
-        // Long output is the file only (its caption carries the
-        // info); the waiting/confirm card is deleted.
-        const claimId = await reporter.settle();
-        if (claimId) {
-          try { await tg.deleteMessage(chatId, claimId); } catch { /* gone */ }
-        }
-        return result;
-      }
+      const claimId = await reporter.settle();
+      const mdFile = !stderr && result.code === 0
+        ? exactCatMarkdownFile(command) : null;
+      const sent = await sendLongOutput(chatId, {
+        body: fileText,
+        firstEditId: claimId,
+        fileName: mdFile || filename,
+        fileMeta: {
+          caption: T("output_file_caption_short",
+            esc(title), esc(server.name)),
+          extra: captionLine
+            ? [`<code>${esc(captionLine)}</code>`] : [],
+        },
+      });
+      if (sent) return result;
       const html = [
         header,
         T("output_file_failed"),
@@ -2712,7 +3286,7 @@ export function createBot({
     }
     rows.push([
       { text: T("btn_fav_add"), callback_data: callbackData("favnew", server.id) },
-      { text: T("btn_back_server"), callback_data: callbackData("srv", server.id) },
+      { text: T("btn_back_profile"), callback_data: callbackData("prof", server.id) },
     ]);
     await editOrSend(chatId, messageId, lines.join("\n"), rows);
   }
@@ -2771,15 +3345,20 @@ export function createBot({
     // shell variables on the server, never interpolated by us.
     return [
       `cd -- ${shellQuote(path)} || exit 126`,
-      "{",
+      // Size via stat, never wc: sizing must not read every file
+      // in the directory (a folder of multi-GB files would be
+      // read whole, round 40-6). The counter stops the loop at
+      // the listing cap instead of walking a huge directory
+      // behind a `head` that already closed.
+      "n=0",
       "for f in .[!.]* ..?* *; do",
       '  [ -e "$f" ] || [ -L "$f" ] || continue',
+      "  n=$((n+1)); [ $n -gt 501 ] && break",
       '  if [ -d "$f" ]; then t=d; elif [ -f "$f" ]; then t=f; elif [ -L "$f" ]; then t=l; else t=o; fi',
-      '  s=0; if [ -f "$f" ]; then s=$(wc -c < "$f" 2>/dev/null || echo 0); fi',
+      '  s=0; if [ -f "$f" ]; then s=$(stat -c %s -- "$f" 2>/dev/null || stat -f %z -- "$f" 2>/dev/null || echo 0); fi',
       "  b=$(printf %s \"$f\" | base64 2>/dev/null | tr -d '\\n')",
       "  printf '%s %s %s\\n' \"$t\" \"$s\" \"$b\"",
       "done",
-      "} | head -n 501",
     ].join("\n");
   }
 
@@ -2844,7 +3423,7 @@ export function createBot({
     if (page > 0) nav.push({ text: T("btn_prev_page"), callback_data: callbackData("fpage", page - 1, browse.gen) });
     if (page < pages - 1) nav.push({ text: T("btn_next_page"), callback_data: callbackData("fpage", page + 1, browse.gen) });
     rows.push(nav);
-    rows.push([{ text: T("btn_back_server"), callback_data: callbackData("srv", server.id) }]);
+    rows.push([{ text: T("btn_back_profile"), callback_data: callbackData("prof", server.id) }]);
     await editOrSend(chatId, messageId, lines.join("\n"), rows);
   }
 
@@ -2868,7 +3447,7 @@ export function createBot({
         `<pre>${esc(path)}</pre>`,
       ].join("\n");
       await reporter.final(html, [[
-        { text: T("btn_back_server"), callback_data: callbackData("srv", server.id) },
+        { text: T("btn_back_profile"), callback_data: callbackData("prof", server.id) },
       ]], { card: true });
       return;
     }
@@ -2940,7 +3519,10 @@ export function createBot({
       ]], { card: true });
       return;
     }
-    const shown = text.slice(0, LONG_OUTPUT_CHARS);
+    const envValues = (await loadEnvVars(server))
+      .map((v) => v.value).filter(Boolean);
+    const shown = fitEscaped(
+      maskExactValues(text, envValues), LONG_OUTPUT_CHARS);
     const html = [
       `<b>${T("view_title", esc(server.name))}</b>`,
       T("file_path"),
@@ -2963,10 +3545,18 @@ export function createBot({
   let wizardTotal = 7;
   const wizardStep = (n) => T("wizard_step", n, wizardTotal);
 
+  async function readWizardSecrets(state) {
+    // Purpose-bound AAD (round 40-4); the empty-AAD fallback
+    // only reads a wizard started before this deploy, and the
+    // next setSecret re-encrypts it bound.
+    return await decryptJson(state.secret_enc, credKey, "wizard-secret") ??
+      await decryptJson(state.secret_enc, credKey) ?? {};
+  }
+
   async function setSecret(state, patch) {
-    const secrets = await decryptJson(state.secret_enc, credKey) ?? {};
+    const secrets = await readWizardSecrets(state);
     Object.assign(secrets, patch);
-    state.secret_enc = await encryptJson(secrets, credKey);
+    state.secret_enc = await encryptJson(secrets, credKey, "wizard-secret");
   }
 
   async function askSudo(chatId, messageId, state) {
@@ -3021,7 +3611,7 @@ export function createBot({
         [T("summary_auth"), authText],
         [T("summary_run"), d.sudo ? T("summary_sudo") : T("summary_no_sudo")],
         ...(parseTags(d.tags).length
-          ? [[T("dash_tags"), `<code>${esc(parseTags(d.tags).join("، "))}</code>`]] : []),
+          ? [[T("dash_tags"), `<code>${esc(parseTags(d.tags).join(listSep()))}</code>`]] : []),
         ...(wizardTotal === 8
           ? [[T("summary_jump"),
               d.jumpName ? esc(d.jumpName) : T("summary_direct")]]
@@ -3036,7 +3626,7 @@ export function createBot({
   }
 
   async function finishAdd(chatId, state, messageId = null) {
-    const secrets = await decryptJson(state.secret_enc, credKey) ?? {};
+    const secrets = await readWizardSecrets(state);
     const cred = {
       host: state.draft.host,
       port: state.draft.port,
@@ -3047,8 +3637,10 @@ export function createBot({
       passphrase: secrets.passphrase,
       sudoPassword: secrets.sudoPassword,
     };
+    let jumpServerForPin = null;
     if (state.draft.jumpServerId) {
       const jumpServer = await store.getServer(state.draft.jumpServerId);
+      jumpServerForPin = jumpServer;
       const jumpCred = jumpServer
         ? await decryptJson(jumpServer.cred_enc, credKey, jumpServer.id)
         : null;
@@ -3085,6 +3677,15 @@ export function createBot({
       await showMenu(chatId, await reporter.settle(), note);
       return;
     }
+    // The test connect just verified (or first saw) the jump
+    // hop's key too: pin it like every other path, or a restored
+    // unpinned jump server stays TOFU on every later connect
+    // through this target (round 40-15).
+    if (jumpServerForPin && !jumpServerForPin.host_fingerprint &&
+        FINGERPRINT_RE.test(result.jumpFingerprint ?? "")) {
+      await store.updateHostFingerprint(
+        jumpServerForPin.id, result.jumpFingerprint).catch(() => {});
+    }
     const { jump: _jump, ...storedCred } = cred;
     const serverId = newId();
     const server = {
@@ -3112,7 +3713,6 @@ export function createBot({
       T("fingerprint_saved"),
       `<pre>${esc(result.fingerprint ?? "")}</pre>`,
       T("fingerprint_warn"),
-      dashboardHtml(server, "", state.draft.jumpName ?? ""),
     ].join("\n");
     await reporter.final(html, null, { card: true });
   }
@@ -3213,6 +3813,11 @@ export function createBot({
         return;
       }
       case "sudo_password": {
+        if (!isUsableSudoPassword(message.text)) {
+          await ask(chatId, null, T("sudo_password_bad"),
+            null, wizardStep(7));
+          return;
+        }
         state.draft.sudo = true;
         await setSecret(state, { sudoPassword: message.text });
         await maybeAskJump(chatId, null, state);
@@ -3249,16 +3854,7 @@ export function createBot({
     }
     state.draft.authType = "key";
     await setSecret(state, { privateKey: normalized });
-    const encrypted =
-      /BEGIN ENCRYPTED PRIVATE KEY/.test(keyText) ||
-      (/BEGIN OPENSSH PRIVATE KEY/.test(keyText) &&
-        /(aes(128|256)-(ctr|gcm)|chacha20-poly1305)/.test(
-          (() => {
-            try {
-              return atob(keyText.replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""));
-            } catch { return ""; }
-          })(),
-        ));
+    const encrypted = keyNeedsPassphrase(keyText);
     if (encrypted) {
       state.step = "passphrase";
       await store.setState(state);
@@ -3285,7 +3881,7 @@ export function createBot({
         ?.body ?? "";
       const vars = snippetVariables(body);
       lines.push(`<code>${esc(row.name)}</code>` +
-        (vars.length ? ` · ${esc(vars.join("، "))}` : ""));
+        (vars.length ? ` · ${esc(vars.join(listSep()))}` : ""));
       keyboard.push([
         { text: `▶ ${sanitizeText(row.name, 42)}`,
           callback_data: callbackData("snip", row.id) },
@@ -3295,8 +3891,9 @@ export function createBot({
     }
     lines.push(T("snips_hint"));
     lines.push(bashPre("echo {{name}}\nls {{dir}}"));
-    await editOrSend(chatId, messageId, lines.join("\n"),
-      keyboard.length ? keyboard : null);
+    keyboard.push([{ text: T("btn_back_profile"),
+      callback_data: callbackData("prof", server.id) }]);
+    await editOrSend(chatId, messageId, lines.join("\n"), keyboard);
   }
 
   async function addSnippet(chatId, messageId, server, name, body) {
@@ -3341,14 +3938,19 @@ export function createBot({
     const vars = snippetVariables(body);
     if (!vars.length) {
       await store.setState({ step: "ready", serverId: server.id });
+      // Same privacy rule as the variable path: a snippet body
+      // may carry an inline secret, so it is never recorded as
+      // history/last-command (round 40-17). Env injection stays
+      // on explicitly, as recordLast no longer implies it.
       await runOnServer(chatId, server, body, {
         editMessageId: messageId, showCommand: true,
+        recordLast: false, envInject: true,
       });
       return;
     }
-    // Variables are prompted one by one; answers are normal chat
-    // messages (kept, unless they look like a secret) and values
-    // are stored encrypted in the flow state.
+    // Variables are prompted one by one; answer messages are
+    // deleted (values may be one-run secrets) and values are
+    // stored encrypted in the flow state.
     await store.setState({
       step: "snip_vars", serverId: server.id, snippetId: row.id,
       name: row.name, vars, idx: 0,
@@ -3359,6 +3961,12 @@ export function createBot({
   }
 
   async function continueSnippetVars(chatId, message, state) {
+    // Variable values may be secrets meant for one run only:
+    // the answer message is deleted like other secret entries.
+    const deleted = await deleteUserMessage(chatId, message.message_id);
+    if (!deleted) {
+      await tg.sendRich(chatId, T("secret_not_deleted"), null, rtlOpts());
+    }
     const server = await store.getServer(state.serverId);
     if (!server) { await store.setState(null); await showMenu(chatId); return; }
     const saved = await decryptJson(state.values_enc, credKey, "snipvars");
@@ -3469,7 +4077,7 @@ export function createBot({
   let followState = null;
 
   function followHtml(f, note = "") {
-    const body = tidyOutput(f.buffer).slice(-3000);
+    const body = fitEscaped(tidyOutput(f.buffer), LONG_OUTPUT_CHARS, { tail: true });
     return [
       T("follow_started", esc(f.serverName)),
       ...(f.target
@@ -3554,16 +4162,18 @@ export function createBot({
     } catch (err) {
       const html = [
         T("follow_failed", esc(server.name)),
-        esc(sshErrorText(err)),
+        sshErrorHtml(err),
       ].join("\n");
       await reporter.final(html, null, { card: false });
       return;
     }
+    await maybePin(server, cred, handle);
     const f = {
       chatId, messageId: reporter.progressId, reporter,
       serverId: server.id,
       serverName: server.name, target: built.target,
-      buffer: "", total: 0, stopped: false, echoPending: built.command,
+      buffer: "", total: 0, rawTotal: 0, stopped: false,
+      echoPending: built.command,
       flushTimer: null, autoTimer: null, lastEditAt: 0,
       close: handle.close,
     };
@@ -3581,6 +4191,15 @@ export function createBot({
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
+          // Raw bytes cap too: an escape-dense flood strips to
+          // almost nothing, so the clean-char cap alone would
+          // let it stream for the whole follow window.
+          f.rawTotal += value.length;
+          if (f.rawTotal > 1048576) {
+            stopFollow("capped").catch(() => {});
+            try { await reader.cancel(); } catch { /* done */ }
+            return;
+          }
           appendFollow(f,
             stripper.push(decoder.decode(value, { stream: true })));
         }
@@ -3609,7 +4228,12 @@ export function createBot({
       f.echoPending = null;
     }
     f.total += clean.length;
-    f.buffer = (f.buffer + clean).slice(-FOLLOW_MAX_CHARS);
+    f.buffer = appendTerminalText(f.buffer, clean);
+    if (f.buffer.length > FOLLOW_MAX_CHARS + 16384) {
+      // Hysteresis, like the session buffer: slicing to the cap
+      // on every small chunk copies ~64k per chunk under a flood.
+      f.buffer = f.buffer.slice(-FOLLOW_MAX_CHARS);
+    }
     if (f.total > FOLLOW_MAX_CHARS) {
       stopFollow("capped").catch(() => {});
       return;
@@ -3654,7 +4278,7 @@ export function createBot({
       const tags = parseTags(server.tags);
       const lines = [
         tags.length
-          ? T("tags_current", esc(server.name), esc(tags.join("، ")))
+          ? T("tags_current", esc(server.name), esc(tags.join(listSep())))
           : T("tags_none"),
         T("tag_hint"),
       ];
@@ -3672,7 +4296,7 @@ export function createBot({
     await store.updateServerTags(server.id, serializeTags(tags));
     server.tags = serializeTags(tags);
     await editOrSend(chatId, null,
-      T("tags_set", esc(server.name), esc(tags.join("، "))), null);
+      T("tags_set", esc(server.name), esc(tags.join(listSep()))), null);
   }
 
   async function showEnv(chatId, messageId, server, note = "") {
@@ -3689,7 +4313,7 @@ export function createBot({
   }
 
   async function saveEnvVar(chatId, messageId, server, name, value) {
-    if (!validEnvValue(value)) {
+    if (!isSafeEnvName(name) || !validEnvValue(value)) {
       await showEnv(chatId, messageId, server, T("env_bad"));
       return;
     }
@@ -3884,6 +4508,7 @@ export function createBot({
     if (resolved) return resolved;
     const stat = await ssh.statPath(
       cred, server.cwd || "/", fileOpts(chatId, server, cred));
+    await maybePin(server, cred, stat);
     resolved = resolveRemotePath(clean, {
       cwd: server.cwd ?? "", home: stat.home,
     });
@@ -3910,7 +4535,7 @@ export function createBot({
         T("mux_failed", esc(server.name)),
         err.hop === "jump"
           ? T("jump_failed", esc(cred.jump?.name ?? ""))
-          : esc(sshErrorText(err)),
+          : sshErrorHtml(err),
       ].join("\n"), null, { card: false });
       return;
     }
@@ -3968,7 +4593,7 @@ export function createBot({
           : T("mux_failed", esc(server.name)), null, { card: false });
       } catch (err) {
         await editOrSend(chatId, null, [
-          T("mux_failed", esc(server.name)), esc(sshErrorText(err)),
+          T("mux_failed", esc(server.name)), sshErrorHtml(err),
         ].join("\n"), null, { card: false });
       }
       return;
@@ -4042,6 +4667,7 @@ export function createBot({
       if (!path) throw Object.assign(new Error("bad path"), { kind: "bad" });
       const stat = await ssh.statPath(
         cred, path, fileOpts(chatId, server, cred));
+      await maybePin(server, cred, stat);
       if (!stat.isFile) {
         await reporter.final([
           T("download_not_file"),
@@ -4121,7 +4747,7 @@ export function createBot({
       } else if (err.hop === "jump") {
         lines.push(T("jump_failed", esc(cred.jump?.name ?? "")));
       } else {
-        lines.push(esc(sshErrorText(err)));
+        lines.push(sshErrorHtml(err));
       }
       await reporter.final(lines.join("\n"),
         null, { card: false });
@@ -4175,7 +4801,7 @@ export function createBot({
         T("upload_failed", esc(server.name)),
         err.hop === "jump"
           ? T("jump_failed", esc(cred.jump?.name ?? ""))
-          : esc(sshErrorText(err)),
+          : sshErrorHtml(err),
       ].join("\n"), null, { card: false });
     }
   }
@@ -4184,7 +4810,8 @@ export function createBot({
    * argument) is the destination path; without one it lands in
    * the server cwd under its own name. The file message is
    * deleted after receipt, like other secret-bearing files. */
-  async function uploadFlow(chatId, server, message, targetArg = "") {
+  async function uploadFlow(chatId, server, message, targetArg = "",
+      preBytes = null) {
     const doc = message.document;
     await deleteUserMessage(chatId, message.message_id);
     if (typeof doc.file_size === "number" &&
@@ -4198,7 +4825,8 @@ export function createBot({
       T("upload_sending", sizeText(doc.file_size ?? 0),
         esc(server.name)));
     await reporter.start();
-    const bytes = await tg.downloadFileBytes(doc.file_id, MAX_UPLOAD_BYTES);
+    const bytes = preBytes ??
+      await tg.downloadFileBytes(doc.file_id, MAX_UPLOAD_BYTES);
     if (!bytes) {
       await reporter.final(T("upload_too_big"), null);
       return;
@@ -4218,56 +4846,64 @@ export function createBot({
       await reporter.final(T("upload_bad_path"), null);
       return;
     }
+    // Overwrite confirmation bound to the exact file seen: size
+    // and (when available) SHA-256 ride in the hold and are
+    // re-checked at confirm time, so a file changed between
+    // the card and the tap is not silently replaced
+    // (round 40-14).
+    const askOverwrite = async (path, stat) => {
+      const expectedSha = await ssh.remoteSha256(
+        cred, path, fileOpts(chatId, server, cred)).catch(() => null);
+      await askConfirm(chatId,
+        await reporter.settle() ?? await trackedCard(chatId), {
+        step: "upload_overwrite", serverId: server.id,
+        hold: { path, bytes, expectedSize: stat.size ?? null,
+          expectedSha, wasSymlink: Boolean(stat.isSymlink) },
+        html: [
+          T("upload_overwrite_ask", esc(server.name),
+            sizeText(stat.size ?? 0), sizeText(bytes.length)),
+          ...(stat.isSymlink ? [T("upload_symlink_warn")] : []),
+          ...(expectedSha === null ? [T("upload_hash_unknown_warn")] : []),
+          T("file_path"), `<pre>${esc(path)}</pre>`,
+        ].join("\n"),
+        yesText: T("btn_overwrite_yes"),
+      });
+    };
     let path;
     try {
-      if (wanted) {
-        path = await resolvePath(chatId, server, cred, wanted);
-        if (path) {
-          const stat = await ssh.statPath(
+      path = wanted
+        ? await resolvePath(chatId, server, cred, wanted)
+        : await resolvePath(
+            chatId, server, cred, safeFilename(doc.file_name || "file"));
+      if (path) {
+        let stat = await ssh.statPath(
+          cred, path, fileOpts(chatId, server, cred));
+        await maybePin(server, cred, stat);
+        if (wanted && stat.isDirectory) {
+          // Destination is a folder: the file lands inside it
+          // under its own name — and THAT path must be checked
+          // too, or an existing file there is overwritten with
+          // no confirmation at all (round 40-14).
+          path = `${path.replace(/\/$/, "")}/${
+            safeFilename(doc.file_name || "file")}`;
+          stat = await ssh.statPath(
             cred, path, fileOpts(chatId, server, cred));
-          if (stat.isDirectory) {
-            path = `${path.replace(/\/$/, "")}/${
-              safeFilename(doc.file_name || "file")}`;
-          } else if (stat.exists) {
-            await askConfirm(chatId,
-              await reporter.settle() ?? await trackedCard(chatId), {
-              step: "upload_overwrite", serverId: server.id,
-              hold: { path, bytes },
-              html: [
-                T("upload_overwrite_ask", esc(server.name),
-                  sizeText(stat.size ?? 0), sizeText(bytes.length)),
-                T("file_path"), `<pre>${esc(path)}</pre>`,
-              ].join("\n"),
-              yesText: T("btn_overwrite_yes"),
-            });
-            return;
-          }
+          await maybePin(server, cred, stat);
         }
-      } else {
-        path = await resolvePath(
-          chatId, server, cred, safeFilename(doc.file_name || "file"));
-        if (path) {
-          const stat = await ssh.statPath(
-            cred, path, fileOpts(chatId, server, cred));
-          if (stat.exists && !stat.isDirectory) {
-            await askConfirm(chatId,
-              await reporter.settle() ?? await trackedCard(chatId), {
-              step: "upload_overwrite", serverId: server.id,
-              hold: { path, bytes },
-              html: [
-                T("upload_overwrite_ask", esc(server.name),
-                  sizeText(stat.size ?? 0), sizeText(bytes.length)),
-                T("file_path"), `<pre>${esc(path)}</pre>`,
-              ].join("\n"),
-              yesText: T("btn_overwrite_yes"),
-            });
-            return;
-          }
+        if (stat.isFile) {
+          await askOverwrite(path, stat);
+          return;
+        }
+        if (stat.exists) {
+          // Directory collision, fifo, device, broken symlink:
+          // never write into a non-regular target.
+          await reporter.final(T("upload_bad_path"), null);
+          return;
         }
       }
     } catch (err) {
       await reporter.final([
-        T("upload_failed", esc(server.name)), esc(sshErrorText(err)),
+        T("upload_failed", esc(server.name)), sshErrorHtml(err),
       ].join("\n"), null, { card: false });
       return;
     }
@@ -4292,6 +4928,7 @@ export function createBot({
       }
       const stat = await ssh.statPath(
         cred, path, fileOpts(chatId, server, cred));
+      await maybePin(server, cred, stat);
       if (!stat.isFile) {
         await editOrSend(chatId, null, T("download_not_file"), null);
         return;
@@ -4328,7 +4965,14 @@ export function createBot({
       }
       await store.setState({
         step: "edit_wait", serverId: server.id, path,
-        wasSymlink: Boolean(stat.isSymlink), ts: Date.now(),
+        wasSymlink: Boolean(stat.isSymlink),
+        // Hash of the exact bytes sent for editing: the write
+        // side refuses if the file changed meanwhile, instead
+        // of overwriting a newer version the owner never saw
+        // (the backup alone only preserved it silently,
+        // round 40-14).
+        origSha: await sha256Hex(bytes),
+        ts: Date.now(),
       });
       if (bytes.length === 0) {
         await editOrSend(chatId, null, [
@@ -4342,7 +4986,7 @@ export function createBot({
         err.kind === "too_big"
           ? T("edit_too_big", sizeText(err.size ?? MAX_EDIT_BYTES + 1),
               sizeText(MAX_EDIT_BYTES))
-          : esc(sshErrorText(err)),
+          : sshErrorHtml(err),
       ].join("\n"), null, { card: false });
     }
   }
@@ -4369,6 +5013,7 @@ export function createBot({
       hold: {
         path: state.path, backupPath, bytes,
         wasSymlink: Boolean(state.wasSymlink),
+        origSha: state.origSha ?? null,
       },
       html: [
         T("edit_confirm_ask", sizeText(bytes.length), esc(server.name)),
@@ -4396,6 +5041,7 @@ export function createBot({
       // since it was sent for editing, write nothing.
       const stat = await ssh.statPath(
         cred, hold.path, fileOpts(chatId, server, cred));
+      await maybePin(server, cred, stat);
       if (!stat.isFile ||
           Boolean(stat.isSymlink) !== Boolean(hold.wasSymlink)) {
         await reporter.final([
@@ -4403,6 +5049,28 @@ export function createBot({
           T("file_path"), `<pre>${esc(hold.path)}</pre>`,
         ].join("\n"), null, { card: false });
         return;
+      }
+      if (hold.origSha) {
+        let nowSha = await ssh.remoteSha256(
+          cred, hold.path, fileOpts(chatId, server, cred))
+          .catch(() => null);
+        if (nowSha === null) {
+          // No remote hash tool: compare bytes directly (the
+          // edit cap keeps this small); any failure to read the
+          // current file counts as changed, never as consent.
+          const current = await ssh.downloadBytes(cred, hold.path, {
+            ...fileOpts(chatId, server, cred),
+            maxBytes: MAX_EDIT_BYTES,
+          }).catch(() => null);
+          nowSha = current ? await sha256Hex(current) : "";
+        }
+        if (nowSha !== hold.origSha) {
+          await reporter.final([
+            T("edit_changed"),
+            T("file_path"), `<pre>${esc(hold.path)}</pre>`,
+          ].join("\n"), null, { card: false });
+          return;
+        }
       }
       // Backup first; if it cannot be made, nothing is written.
       // Refuse a pre-existing backup path outright so a planted
@@ -4440,7 +5108,7 @@ export function createBot({
       ].join("\n"), null, { card: false });
     } catch (err) {
       await reporter.final([
-        T("edit_failed", esc(server.name)), esc(sshErrorText(err)),
+        T("edit_failed", esc(server.name)), sshErrorHtml(err),
       ].join("\n"), null, { card: false });
     }
   }
@@ -4504,10 +5172,12 @@ export function createBot({
         Number(m[1]) >= 1 && Number(m[1]) <= 100) {
       cfg.diskPct = Number(m[1]);
       cfg.enabled = true;
+      resetState = true;
     } else if ((m = text.match(/^mem(?:ory)?\s+(\d{1,3})$/i)) &&
         Number(m[1]) >= 1 && Number(m[1]) <= 100) {
       cfg.memPct = Number(m[1]);
       cfg.enabled = true;
+      resetState = true;
     } else if ((m = text.match(/^service\s+(\S+)$/i))) {
       if (/^off$/i.test(m[1])) cfg.service = "";
       else if (/^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$/.test(m[1])) {
@@ -4517,9 +5187,13 @@ export function createBot({
         return;
       }
       cfg.enabled = true;
+      // A renamed service is a new thing to watch: stale firing
+      // state would swallow its first down alert (round 40-16).
+      resetState = true;
     } else if ((m = text.match(/^down\s+(on|off)$/i))) {
       cfg.down = m[1].toLowerCase() === "on";
       cfg.enabled = true;
+      resetState = true;
     } else if ((m = text.match(/^quiet\s+(\S+)$/i))) {
       if (/^off$/i.test(m[1])) cfg.quiet = "";
       else if (parseQuietHours(m[1])) cfg.quiet = m[1];
@@ -4532,7 +5206,8 @@ export function createBot({
       await showAlerts(chatId, server, T("alerts_bad"));
       return;
     }
-    // Toggling alerts off/on starts from a clean firing state:
+    // Toggling alerts off/on (or changing what is watched)
+    // starts from a clean firing state:
     // a stale firing kind must not suppress the first alert
     // after re-enable, nor send a recovery for a months-old one.
     await store.setAlertConfig(server.id, cfg, resetState ? {} : state);
@@ -4558,7 +5233,7 @@ export function createBot({
       return T("jump_failed", esc(cred?.jump?.name ?? ""));
     }
     if (err?.message === "command timeout") return T("multi_timeout");
-    return esc(sshErrorText(err));
+    return sshErrorHtml(err);
   }
 
   async function runMulti(chatId, targets, command,
@@ -4621,37 +5296,47 @@ export function createBot({
           server, null, result.cwd || server.cwd))} · ` +
           `${esc(server.host)}</code>`;
         const meta = exitHtml(result.code, ms);
-        if (body.length > LONG_OUTPUT_CHARS) {
+        let delivered = true;
+        if (body.length > LONG_OUTPUT_CHARS ||
+        fitEscaped(body, LONG_OUTPUT_CHARS).length < body.length) {
           const slug = server.name
             .replace(/[^a-zA-Z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") ||
             "server";
-          const sent = await tg.sendDocument(
-            chatId, `output-${slug}.txt`,
-            new TextEncoder().encode(body.slice(0, MAX_OUTPUT_CHARS)),
-            T("output_file_caption_short", T("command"),
-              esc(server.name)) +
-              (exitText(result.code, ms)
-                ? `\n${exitText(result.code, ms)}` : ""));
+          const sent = await sendLongOutput(chatId, {
+            body: body.slice(0, MAX_OUTPUT_CHARS),
+            firstEditId: claim(),
+            fileName: `output-${slug}.txt`,
+            fileMeta: {
+              caption: T("output_file_caption_short",
+                esc(T("command")), esc(server.name)),
+              extra: exitText(result.code, ms)
+                ? [`<code>${esc(exitText(result.code, ms))}</code>`]
+                : [],
+            },
+          });
           if (!sent) {
+            // Output never reached the owner: the summary must
+            // not count this server as a success (round 40-30).
+            delivered = false;
             await editOrSend(chatId, claim(), [
               header, T("output_file_failed"),
               ...(meta ? [meta] : []),
             ].join("\n"), null, { card: false });
           }
         } else {
-          await editOrSend(chatId, claim(), [
+          delivered = Boolean(await editOrSend(chatId, claim(), [
             ...framedOutput(
               `${outputHeaderText(server, null, result.cwd || server.cwd)}` +
               ` · ${server.host}`,
               body || T("no_output")),
             ...(meta ? [meta] : []),
-          ].join("\n"), null, { card: false });
+          ].join("\n"), null, { card: false }));
         }
-        if (result.code === 0) okCount += 1;
+        if (result.code === 0 && delivered) okCount += 1;
         else failCount += 1;
         doneCount += 1;
         reporter.update(framedOutput(
-          `${targets.length} servers`,
+          T("multi_progress", targets.length),
           `${doneCount}/${targets.length}\n` +
           progressBar(targets.length
             ? doneCount / targets.length * 100 : 100)).join("\n"))
@@ -4665,7 +5350,7 @@ export function createBot({
         }
         doneCount += 1;
         reporter.update(framedOutput(
-          `${targets.length} servers`,
+          T("multi_progress", targets.length),
           `${doneCount}/${targets.length}\n` +
           progressBar(targets.length
             ? doneCount / targets.length * 100 : 100)).join("\n"))
@@ -4844,7 +5529,7 @@ export function createBot({
     } catch (err) {
       await editOrSend(chatId, messageId, [
         T("genkey_install_failed", esc(server.name)),
-        esc(sshErrorText(err)),
+        sshErrorHtml(err),
       ].join("\n"), null, { card: false });
     }
   }
@@ -4871,12 +5556,13 @@ export function createBot({
       passphrase: undefined,
     };
     try {
-      await ssh.testConnect(
+      const tested = await ssh.testConnect(
         { ...newStored, jump },
         {
           ...kiOpts(chatId, server, resolved.cred),
           expectedFingerprint: server.host_fingerprint,
         });
+      await maybePin(server, resolved.cred, tested);
     } catch {
       await editOrSend(chatId, messageId,
         T("genkey_use_failed", esc(server.name)), null, { card: false });
@@ -4900,24 +5586,35 @@ export function createBot({
       const cred = await decryptJson(server.cred_enc, credKey, server.id);
       if (!cred) return null;
       delete cred.jump;
+      // A backup that silently omits pieces (or reroutes a
+      // server) is worse than no backup: any undecryptable row
+      // fails the whole export (round 40-12).
       const snippets = [];
       for (const row of await store.listSnippets(server.id)) {
         const body = (await decryptJson(
           row.body_enc, credKey, `snip:${row.id}`))?.body;
-        if (body) snippets.push({ name: row.name, body });
+        if (!body) return null;
+        snippets.push({ name: row.name, body });
       }
       const favorites = [];
       for (const row of await store.listFavorites(server.id)) {
         const command = await decryptCommand(row.command_enc, `fav:${row.id}`);
-        if (command) favorites.push(command);
+        if (!command) return null;
+        favorites.push(command);
       }
+      const envRows = await store.listEnv(server.id);
       const env = await loadEnvVars(server);
+      if (env.length !== envRows.length) return null;
+      const startupEnc = await store.getStartup(server.id);
+      const startup = await loadStartup(server);
+      if (startupEnc && !startup.length) return null;
       const alerts = await store.getAlertConfig(server.id);
       const schedules = [];
       for (const row of await store.listSchedules(server.id)) {
         const command = await decryptCommand(
           row.command_enc, `sched:${row.id}`);
-        if (command) schedules.push({ spec: row.spec, command });
+        if (!command) return null;
+        schedules.push({ spec: row.spec, command });
       }
       outServers.push({
         name: server.name, host: server.host, port: server.port,
@@ -4932,23 +5629,29 @@ export function createBot({
         host_fingerprint: server.host_fingerprint,
         cwd: server.cwd ?? "",
         tags: parseTags(server.tags),
+        // A dangling jump reference must never export as a
+        // direct server: restoring that file would send the
+        // credential straight to a host the owner only ever
+        // reached through the jump (round 40-12).
         jumpIndex: server.jump_server_id
-          ? (indexById.get(server.jump_server_id) ?? null) : null,
+          ? (indexById.get(server.jump_server_id) ?? -1) : null,
         snippets, favorites,
-        startup: await loadStartup(server),
+        startup,
         env, alerts: alerts?.config ?? null, schedules,
       });
+    }
+    if (outServers.some((sv) => sv.jumpIndex === -1)) {
+      return { error: "jump_missing" };
     }
     const genKeys = [];
     for (const key of await store.listGenKeys()) {
       const saved = await decryptJson(
         key.private_enc, credKey, `genkey:${key.id}`);
-      if (saved?.privateKey) {
-        genKeys.push({
-          name: key.name, publicKey: key.public_key,
-          privateKey: saved.privateKey,
-        });
-      }
+      if (!saved?.privateKey) return null;
+      genKeys.push({
+        name: key.name, publicKey: key.public_key,
+        privateKey: saved.privateKey,
+      });
     }
     return {
       v: 1,
@@ -4962,12 +5665,29 @@ export function createBot({
 
   async function doBackup(chatId, password, returnServerId) {
     const payload = await buildBackupPayload();
-    if (!payload) {
+    if (!payload || payload.error) {
       await editOrSend(chatId, await trackedCard(chatId),
-        T("cred_unreadable"), null);
+        T(payload?.error ?? "cred_unreadable"), null);
       return;
     }
-    const text = await encryptBackup(payload, password);
+    // Refuse an oversized backup instead of sending a file the
+    // restore path itself would reject as too large.
+    if (new TextEncoder().encode(JSON.stringify(payload)).length >
+        MAX_BACKUP_BYTES) {
+      await store.setState(returnServerId
+        ? { step: "ready", serverId: returnServerId } : null);
+      await editOrSend(chatId, await trackedCard(chatId),
+        T("backup_too_big"), null);
+      return;
+    }
+    const text = await encryptBackup(payload, password, pbkdf2Runner);
+    if (new TextEncoder().encode(text).length > MAX_BACKUP_BYTES) {
+      await store.setState(returnServerId
+        ? { step: "ready", serverId: returnServerId } : null);
+      await editOrSend(chatId, await trackedCard(chatId),
+        T("backup_too_big"), null);
+      return;
+    }
     const stamp = tehranStamp(Date.now()).replaceAll("-", "")
       .replaceAll(":", "").replace(" ", "-");
     const sent = await tg.sendDocument(
@@ -4987,7 +5707,95 @@ export function createBot({
     }
   }
 
+  // Raw-row snapshot of everything replace would delete, so a
+  // failure midway can roll back to the exact prior state
+  // (ids and encrypted blobs preserved).
+  async function snapshotRestoreState() {
+    const servers = [];
+    for (const listed of await store.listServers()) {
+      const server = await store.getServer(listed.id);
+      if (!server) continue;
+      servers.push({
+        server,
+        snippets: await store.listSnippets(server.id),
+        favorites: await store.listFavorites(server.id),
+        history: await store.listHistory(server.id, MAX_HISTORY),
+        env: await store.listEnv(server.id),
+        startup: await store.getStartup(server.id),
+        alerts: await store.getAlertConfig(server.id),
+        schedules: await store.listSchedules(server.id),
+      });
+    }
+    return {
+      servers,
+      genKeys: await store.listGenKeys(),
+      settings: await store.getSettings(),
+      language: await store.getLanguage(),
+    };
+  }
+
+  async function rollbackRestoreState(snap) {
+    for (const listed of await store.listServers()) {
+      await store.deleteServer(listed.id).catch(() => {});
+    }
+    for (const key of await store.listGenKeys()) {
+      await store.deleteGenKey(key.id).catch(() => {});
+    }
+    for (const item of snap.servers) {
+      await store.addServer(item.server);
+    }
+    for (const item of snap.servers) {
+      for (const row of item.snippets) await store.addSnippet(row);
+      for (const row of item.favorites) await store.addFavorite(row);
+      for (const row of item.history) {
+        await store.addHistory(row, MAX_HISTORY);
+      }
+      for (const row of item.env) await store.setEnv(row);
+      if (item.startup) {
+        await store.setStartup(item.server.id, item.startup);
+      }
+      if (item.alerts) {
+        await store.setAlertConfig(item.server.id,
+          item.alerts.config, item.alerts.state ?? {});
+      }
+      for (const row of item.schedules) await store.addSchedule(row);
+    }
+    for (const key of snap.genKeys) {
+      const full = key.private_enc ? key : await store.getGenKey(key.id);
+      if (full) await store.addGenKey(full);
+    }
+    if (snap.settings) await store.setSettings(snap.settings);
+    if (snap.language) await store.setLanguage(snap.language);
+  }
+
   async function applyRestore(chatId, payload, mode,
+      messageId = null, prevServerId = null) {
+    if (mode !== "replace") {
+      return applyRestoreInner(chatId, payload, mode,
+        messageId, prevServerId);
+    }
+    let snap;
+    try {
+      snap = await snapshotRestoreState();
+    } catch {
+      await editOrSend(chatId, messageId,
+        T("restore_snapshot_failed"), null);
+      return;
+    }
+    try {
+      await applyRestoreInner(chatId, payload, mode,
+        messageId, prevServerId);
+    } catch {
+      // Replace failed midway: roll back, never leave the
+      // owner with neither the old nor the new servers.
+      try { await rollbackRestoreState(snap); } catch { /* best effort */ }
+      await store.setState(null).catch(() => {});
+      await showMenu(chatId, messageId, T("restore_rolled_back"))
+        .catch(() => {});
+    }
+  }
+
+  async function applyRestoreInner(chatId, payload, mode,
       messageId = null, prevServerId = null) {
     // Validate every server with the wizard's own validators
     // before changing anything.
@@ -5010,6 +5818,9 @@ export function createBot({
         await closeSession(sess, "closed", { notify: false });
       }
       if (followState) await stopFollow("stopped");
+      lastTranscripts.clear();
+      deadSessions.clear();
+      await persistSessionMeta().catch(() => {});
       for (const listed of await store.listServers()) {
         await store.deleteServer(listed.id);
       }
@@ -5143,7 +5954,10 @@ export function createBot({
       for (const sched of source.schedules) {
         if (scheduleBudget <= 0) { droppedAuto += 1; continue; }
         const spec = parseScheduleSpec(sched.spec);
-        if (!spec) continue;
+        if (!spec || nextScheduleRun(spec) === null) {
+          droppedAuto += 1;
+          continue;
+        }
         if (isDangerousCommand(sched.command)) {
           droppedAuto += 1;
           continue;
@@ -5153,7 +5967,7 @@ export function createBot({
           id, server_id: server.id, spec: sched.spec,
           command_enc: await encryptJson(
             { command: sched.command }, credKey, `sched:${id}`),
-          next_run: nextScheduleRun(spec) ?? Date.now() + 3600000,
+          next_run: nextScheduleRun(spec),
           last_run: null, last_status: null, created_at: Date.now(),
         });
         scheduleBudget -= 1;
@@ -5216,6 +6030,21 @@ export function createBot({
   // pin is trusted on first connect. Secrets ride in-memory holds
   // only; file and password messages are deleted like restore's.
 
+  // Name/host/auth per server so the owner confirms exactly
+  // what will be imported (capped; the rest are counted).
+  function importSummaryLines(servers) {
+    const shown = servers.slice(0, 20).map((sv) =>
+      esc(T("import_server_line", sv.name,
+        `${sv.username}@${sv.host}:${sv.port}`,
+        T(sv.cred?.authType === "key"
+          ? "import_auth_key" : "import_auth_password"))));
+    if (servers.length > shown.length) {
+      shown.push(esc(T("import_more_servers",
+        servers.length - shown.length)));
+    }
+    return shown;
+  }
+
   async function importSvPlan(chatId, serverId, {
     hosts, keys = new Map(), vault = new Map(), vaultSkipped = false,
   }) {
@@ -5225,6 +6054,7 @@ export function createBot({
     const lines = [
       T("importsv_summary", clean?.servers.length ?? 0,
         skippedNoCred, skippedInvalid),
+      ...importSummaryLines(clean?.servers ?? []),
       ...(vaultSkipped ? [T("importsv_vault_skipped")] : []),
       ...(skippedNoCred ? [T("importsv_no_cred_note")] : []),
     ];
@@ -5254,7 +6084,7 @@ export function createBot({
     if (parts.vaultBytes && !parts.vaultEntries) {
       if (passwordTried) {
         const opened = (await openSvSealedTolerant(
-          parts.vaultBytes, passwordTried)).result;
+          parts.vaultBytes, passwordTried, pbkdf2Runner)).result;
         if (opened?.kind === "vault") {
           parts = { ...parts, vaultBytes: null,
             vaultEntries: opened.entries };
@@ -5362,8 +6192,15 @@ export function createBot({
       await showSchedules(chatId, server, T("schedule_full"), messageId);
       return;
     }
-    const id = newId();
     const nextRun = nextScheduleRun(spec);
+    if (nextRun === null) {
+      // A spec that can never fire (Feb 31) must not be stored
+      // with a null next_run: cron would read null as due now
+      // and run it anyway (round 40-18).
+      await showSchedules(chatId, server, T("schedule_bad"), messageId);
+      return;
+    }
+    const id = newId();
     await store.addSchedule({
       id, server_id: server.id, spec: specText,
       command_enc: await encryptJson(
@@ -5437,8 +6274,24 @@ export function createBot({
         .filter((row) => row.next_run <= now);
       await runCapped(due, MULTI_CONCURRENCY, async (row) => {
         const spec = parseScheduleSpec(row.spec);
-        const nextRun = spec
-          ? nextScheduleRun(spec, now) : now + 86400000;
+        const nextRun = spec ? nextScheduleRun(spec, now) : null;
+        if (nextRun === null) {
+          // Stored spec can never fire (or is unreadable): drop
+          // it without running — the old fallback ran it daily
+          // (round 40-18).
+          await store.deleteSchedule(row.id).catch(() => {});
+          return;
+        }
+        if (!(row.next_run > 0)) {
+          // Legacy row with a null/zero next_run (impossible
+          // cron stored before the create-side check, or a
+          // Feb-29 spec): reschedule to its real next run
+          // instead of treating null as due immediately.
+          await store.updateScheduleRun(
+            row.id, nextRun, row.last_run ?? null,
+            row.last_status ?? null);
+          return;
+        }
         await store.updateScheduleRun(row.id, nextRun, now, "running");
         const server = await store.getServer(row.server_id);
         if (!server) {
@@ -5489,13 +6342,18 @@ export function createBot({
               : ""]
             .filter(Boolean).join("\n");
           const meta = exitHtml(result.code, ms);
-          if (body.length > LONG_OUTPUT_CHARS) {
-            await tg.sendDocument(
-              chatId, "scheduled-output.txt",
-              new TextEncoder().encode(body.slice(0, MAX_OUTPUT_CHARS)),
-              T("schedule_report", esc(server.name)) +
-                (exitText(result.code, ms)
-                  ? `\n${exitText(result.code, ms)}` : ""));
+          if (body.length > LONG_OUTPUT_CHARS ||
+        fitEscaped(body, LONG_OUTPUT_CHARS).length < body.length) {
+            await sendLongOutput(chatId, {
+              body: body.slice(0, MAX_OUTPUT_CHARS),
+              fileName: "scheduled-output.txt",
+              fileMeta: {
+                caption: T("schedule_report", esc(server.name)),
+                extra: exitText(result.code, ms)
+                  ? [`<code>${esc(exitText(result.code, ms))}</code>`]
+                  : [],
+              },
+            });
           } else {
             // sendRich, not editOrSend: an unsolicited cron report
             // must never clear the owner's in-progress wizard or
@@ -5550,6 +6408,7 @@ export function createBot({
           // the down state (and marking the server offline).
           reading = err?.name === "AuthError" ||
               err?.name === "HostKeyChanged" ||
+              err?.hop === "jump" ||
               err?.message === "jump_missing" ||
               err?.message === "cred_unreadable"
             ? { authError: true } : { down: true };
@@ -5596,29 +6455,27 @@ export function createBot({
             server.id, cfg, nextState).catch(() => {});
           return;
         }
-        // State is saved only after every message actually sent:
+        // State is saved only after the message actually sent:
         // a Telegram failure must retry next cron, not mark the
-        // alert delivered and lose it until recovery.
-        let delivered = true;
+        // alert delivered and lose it until recovery. All kinds
+        // ride ONE message, so a partial delivery cannot resend
+        // the kinds that already arrived next cron (round 40-16).
+        const texts = [];
         for (const alert of alerts) {
           const key = `alert_fired_${alert.kind}`;
-          const text = alert.kind === "disk"
+          texts.push(alert.kind === "disk"
             ? T(key, esc(server.name), alert.value, cfg.diskPct)
             : alert.kind === "mem"
               ? T(key, esc(server.name), alert.value, cfg.memPct)
-              : T(key, esc(server.name));
-          const sent = await tg.sendRich(chatId, text, null, rtlOpts())
-            .catch(() => null);
-          if (!sent) delivered = false;
+              : T(key, esc(server.name)));
         }
         for (const recovery of recoveries) {
-          const sent = await tg.sendRich(chatId,
-            T("alert_recovered", esc(server.name),
-              T(`alert_kind_${recovery.kind}`)),
-            null, rtlOpts()).catch(() => null);
-          if (!sent) delivered = false;
+          texts.push(T("alert_recovered", esc(server.name),
+            T(`alert_kind_${recovery.kind}`)));
         }
-        if (delivered) {
+        const sent = await tg.sendRich(
+          chatId, texts.join("\n"), null, rtlOpts()).catch(() => null);
+        if (sent) {
           await store.setAlertConfig(server.id, cfg, nextState);
         }
       });
@@ -5634,19 +6491,128 @@ export function createBot({
     uptime: "uptime", logs: "logs",
   };
 
+  // Leaving a flow by command (home/exit/menu/cancel/new flow)
+  // must retire its confirmation card and in-memory hold, or a
+  // dead danger/confirm card with live-looking buttons stays in
+  // the chat and a held payload lingers (round 40-10).
+  async function discardFlow(chatId, state) {
+    if (!state || state.step === "ready" || state.step === "home") return;
+    if (state.nonce) holdDrop(state.nonce);
+    if (state.confirmMessageId) {
+      try { await tg.deleteMessage(chatId, state.confirmMessageId); }
+      catch { /* gone */ }
+    }
+  }
+
   async function handleBotCommand(chatId, name, state, arg = "",
       messageId = null) {
-    if (name === "start" || name === "menu") {
-      if (state?.step === "ready" && state.serverId) {
-        const server = await store.getServer(state.serverId);
-        if (server) { await showServer(chatId, null, server); return; }
+    // Per-server action commands from inside the expanded home
+    // section: /c_<code> connect, /s_ status, /f_ files,
+    // /n_ sessions, /g_ settings, /d_ delete (confirm first).
+    const act = name.match(/^([csfngd])_([a-z0-9]{6,})$/);
+    if (act) {
+      const all = await store.listServers();
+      const exact = all.filter(
+        (sv) => serverShortCode(sv, all) === act[2]);
+      const prefix = exact.length ? exact : all.filter((sv) =>
+        String(sv.id).replace(/[^a-z0-9]/gi, "").toLowerCase()
+          .startsWith(act[2]));
+      // An ambiguous prefix picks NOTHING: connecting/deleting
+      // the first match could hit the wrong server.
+      if (prefix.length !== 1) {
+        await showMenu(chatId, null,
+          prefix.length > 1 ? T("short_code_ambiguous") : "");
+        return;
       }
-      if (state?.step !== "ready") await store.setState(null);
+      const server = prefix[0];
+      await discardFlow(chatId, state);
+      const full = await store.getServer(server.id) ?? server;
+      if (act[1] === "c") {
+        const sess = await openSession(chatId, full);
+        if (!sess) return;
+        await rememberRecent(full.id);
+        // Connect shows only the session card, no info card.
+      } else if (act[1] === "s") {
+        await showServer(chatId, null, full);
+      } else if (act[1] === "f") {
+        await store.setState({ step: "ready", serverId: full.id });
+        selectedServerId = full.id;
+        await showFiles(chatId, null, full, full.cwd || ".");
+      } else if (act[1] === "n") {
+        await showSessions(chatId, null, full.id);
+      } else if (act[1] === "g") {
+        await showSettings(chatId, null, full.id);
+      } else {
+        await store.setState({
+          step: "del_confirm", serverId: full.id, ts: Date.now(),
+        });
+        await ask(chatId, null, T("delete_ask", full.name), [[
+          { text: T("btn_delete_yes"),
+            callback_data: callbackData("delok", full.id) },
+          { text: T("btn_no"),
+            callback_data: callbackData("menu") },
+        ]]);
+      }
+      return;
+    }
+    if (["start", "exit", "menu", "servers", "cancel",
+         "addserver", "backup", "restore", "importsv"].includes(name)) {
+      await discardFlow(chatId, state);
+    }
+    if (name === "start") {
+      // Host list, outside every server. Sessions stay open and
+      // listed on their profiles; /exit is the disconnect.
+      await store.setState({ step: "home" });
+      selectedServerId = null;
+      await showMenu(chatId, null, "", false, arg.trim());
+      return;
+    }
+    if (name === "exit") {
+      // Like logout in a normal SSH client: disconnect the
+      // current server's active session, back to the host list.
+      // Sessions on other servers stay open. Bare typed "exit"
+      // is shell input, never this command.
+      await loadSessionMeta();
+      const currentId = state?.step === "ready" ? state.serverId
+        : activeSession()?.serverId ?? null;
+      const server = currentId ? await store.getServer(currentId) : null;
+      if (!server) {
+        await store.setState({ step: "home" });
+        selectedServerId = null;
+        await showMenu(chatId, null, T("exit_none"));
+        return;
+      }
+      const sess = (activeSession()?.serverId === server.id
+        ? activeSession() : null) ??
+        sessionsForServer(server.id)
+          .sort((a, b) => b.lastActivity - a.lastActivity)[0];
+      if (sess) await closeSession(sess, "closed");
+      await store.setState({ step: "home" });
+      selectedServerId = null;
+      await showMenu(chatId, null, T("exit_done", server.name));
+      return;
+    }
+    if (name === "menu") {
+      // Main menu = home list, never the info summary (that is
+      // explicit Status / /info only). In ready/home the place
+      // stays; mid-flow /menu cancels the flow for real (state
+      // home + a clear note), so the next typed line is not
+      // silently consumed as a wizard answer.
+      if (state && state.step !== "ready" && state.step !== "home") {
+        await store.setState({ step: "home" });
+        selectedServerId = null;
+        await showMenu(chatId, null, T("menu_flow_cancelled"));
+        return;
+      }
       await showMenu(chatId);
       return;
     }
     if (name === "servers") {
-      if (state?.step !== "ready") await store.setState(null);
+      // The host list, optionally searched. Like /start it steps
+      // outside every server (sessions stay open): viewing the
+      // list must not leave typed commands aimed at a server.
+      await store.setState({ step: "home" });
+      selectedServerId = null;
       await showMenu(chatId, null, "", false, arg.trim());
       return;
     }
@@ -5666,6 +6632,14 @@ export function createBot({
       return;
     }
     if (name === "endsession" || CONTROL_BYTES[name] || name === "keepalive") {
+      // Control keys are shell input: at home they run nowhere,
+      // exactly like a typed command, and must not silently hit
+      // a background session. /endsession and /keepalive are
+      // explicit session management and stay available.
+      if (CONTROL_BYTES[name] && state?.step === "home") {
+        await showMenu(chatId, null, T("home_typed"));
+        return;
+      }
       await loadSessionMeta();
       let sess = activeSession();
       if ((name === "endsession" || name === "keepalive") && arg.trim()) {
@@ -5673,6 +6647,13 @@ export function createBot({
         sess = openSessions().find((x) => x.number === wanted) ?? null;
       }
       if (!sess) {
+        await editOrSend(chatId, null, T("session_none"), null);
+        return;
+      }
+      if (CONTROL_BYTES[name] && state?.step === "ready" &&
+          state.serverId && state.serverId !== sess.serverId) {
+        // Place state and active tab disagree: a control byte
+        // must never land on the other server's shell.
         await editOrSend(chatId, null, T("session_none"), null);
         return;
       }
@@ -5702,7 +6683,10 @@ export function createBot({
     if (name === "language" || name === "lang") {
       const wanted = arg.trim().toLowerCase();
       if (wanted === "fa" || wanted === "en") {
-        await setLanguage(chatId, null, wanted);
+        const inFlow = state && state.step !== "ready" &&
+          state.step !== "home";
+        await setLanguage(chatId, null, wanted,
+          { preserveFlow: Boolean(inFlow) });
       } else {
         await showLanguage(chatId);
       }
@@ -5710,11 +6694,15 @@ export function createBot({
     }
     if (name === "cancel") {
       const server = state?.serverId ? await store.getServer(state.serverId) : null;
-      if (server) {
+      if (server && ["danger_confirm", "hostkey_confirm"].includes(state?.step)) {
         await store.setState({ step: "ready", serverId: server.id });
-        await showServer(chatId, null, server, T("cancelled"));
+        await editOrSend(chatId, null, T("cancelled"), null);
+      } else if (server && state?.step === "del_confirm") {
+        await store.setState({ step: "home" });
+        selectedServerId = null;
+        await showProfile(chatId, null, server);
       } else {
-        await store.setState(null);
+        await store.setState({ step: "home" });
         await showMenu(chatId, null, T("cancelled"));
       }
       return;
@@ -5782,9 +6770,15 @@ export function createBot({
       return;
     }
     if (name === "importsv") {
+      // Repeated /importsv resets to the file step cleanly and
+      // keeps the selected server (the previous import state
+      // carries it too; dropping it lost the selection and left
+      // the flow looking dead, so the owner repeated the command
+      // and then sent the file into the ready-state upload).
+      if (state?.nonce) holdDrop(state.nonce);
       await store.setState({
         step: "importsv_file",
-        serverId: state?.step === "ready" ? state.serverId : null,
+        serverId: state?.serverId ?? null,
         ts: Date.now(),
       });
       await ask(chatId, null, T("importsv_ask_file"));
@@ -5793,7 +6787,8 @@ export function createBot({
     // Server-scoped commands act on the currently selected server.
     const server = state?.serverId ? await store.getServer(state.serverId) : null;
     if (!server) {
-      await store.setState(null);
+      await store.setState({ step: "home" });
+      selectedServerId = null;
       await showMenu(chatId, null, T("pick_server_first"));
       return;
     }
@@ -5805,7 +6800,7 @@ export function createBot({
       });
       await ask(chatId, null, T("delete_ask", server.name), [[
         { text: T("btn_delete_yes"), callback_data: callbackData("delok", server.id) },
-        { text: T("btn_no"), callback_data: callbackData("srv", server.id) },
+        { text: T("btn_no"), callback_data: callbackData("prof", server.id) },
       ]]);
       return;
     }
@@ -5980,7 +6975,7 @@ export function createBot({
       ? await decryptCommand(server.last_command_enc, `last:${server.id}`)
       : null;
     if (!last) {
-      await showServer(chatId, null, server, T("no_command_yet"));
+      await editOrSend(chatId, null, T("no_command_yet"), null);
       return;
     }
     if (name === "pin") {
@@ -6011,7 +7006,7 @@ export function createBot({
     }
     // A stale button must not silently destroy an in-progress
     // wizard, favorite-add or danger confirmation.
-    const inProgress = state && state.step !== "ready";
+    const inProgress = state && state.step !== "ready" && state.step !== "home";
     if (inProgress) {
       const allowed = {
         danger_confirm: ["dangerok", "dangercancel", "srv", "cancel", "lang"],
@@ -6020,7 +7015,7 @@ export function createBot({
         sudo_choice: ["sudoyes", "sudono", "cancel", "lang"],
         auth_choice: ["authpw", "authkey", "authfile", "authgenkey", "cancel", "lang"],
         port: ["portdef", "cancel", "lang"],
-        del_confirm: ["delok", "srv", "cancel", "lang"],
+        del_confirm: ["delok", "prof", "srv", "cancel", "lang"],
         hostkey_confirm: ["hkok", "srv", "cancel", "lang"],
         jump_choice: ["jumpnone", "jumppick", "cancel", "lang"],
         genkey_pick: ["genkeypick", "cancel", "lang"],
@@ -6031,6 +7026,8 @@ export function createBot({
         genkey_use: ["confirmok", "confirmcancel", "cancel", "lang"],
         restore_confirm: ["restore_replace", "restore_merge",
           "confirmcancel", "cancel", "lang"],
+        favdel_confirm: ["confirmok", "confirmcancel", "cancel", "lang"],
+        snipdel_confirm: ["confirmok", "confirmcancel", "cancel", "lang"],
         importsv_confirm: ["confirmok", "confirmcancel",
           "cancel", "lang"],
       }[state.step] ?? ["cancel", "lang"];
@@ -6039,11 +7036,26 @@ export function createBot({
 
     switch (cb.action) {
       case "menu":
-        if (state?.step !== "ready") await store.setState(null);
+        // Back home always steps outside (sessions stay open);
+        // only /exit disconnects.
+        await discardFlow(chatId, state);
+        await store.setState({ step: "home" });
+        selectedServerId = null;
         await showMenu(chatId, messageId);
         return;
+      case "homepage": {
+        const page = Number(cb.id);
+        await showMenu(chatId, messageId, "", false,
+          state?.step === "home" ? (state.filter ?? "") : "",
+          Number.isInteger(page) ? page : 0);
+        return;
+      }
       case "refresh": {
-        await store.setState(null);
+        await discardFlow(chatId, state);
+        if (state?.step !== "ready") {
+          await store.setState({ step: "home" });
+          selectedServerId = null;
+        }
         const lastRefresh = Number(await store.kvGet("last_probe_refresh") ?? 0);
         if (Date.now() - lastRefresh < 20000) {
           await showMenu(chatId, messageId, T("status_just_checked"));
@@ -6060,30 +7072,120 @@ export function createBot({
         await startAddWizard(chatId, messageId);
         return;
       case "cancel": {
+        await discardFlow(chatId, state);
         const serverId = state?.serverId;
+        const prevStep = state?.step;
         await store.setState(null);
         const server = serverId ? await serverById(serverId) : null;
-        if (server) {
+        if (server && ["danger_confirm", "hostkey_confirm"].includes(prevStep)) {
           await store.setState({ step: "ready", serverId: server.id });
-          await showServer(chatId, messageId, server, T("cancelled"));
+          await editOrSend(chatId, messageId, T("cancelled"), null);
+        } else if (server && prevStep === "del_confirm") {
+          await store.setState({ step: "home" });
+          selectedServerId = null;
+          await showProfile(chatId, messageId, server);
         } else {
+          await store.setState({ step: "home" });
           await showMenu(chatId, messageId, T("cancelled"));
         }
         return;
       }
-      case "srv": {
+      case "prof": {
         const server = await serverById(cb.id);
         if (!server) { await showMenu(chatId, messageId); return; }
-        // Switching server never kills sessions; the newest tab
-        // for this server becomes active if one exists.
-        const forServer = sessionsForServer(server.id)
-          .sort((a, b) => b.lastActivity - a.lastActivity)[0];
-        if (forServer) {
-          activeSessionId = forServer.uid;
-          await persistSessionMeta().catch(() => {});
+        if (state?.step === "del_confirm") {
+          await discardFlow(chatId, state);
+          await store.setState({ step: "home" });
+          selectedServerId = null;
         }
+        await showProfile(chatId, messageId, server);
+        return;
+      }
+      case "pstatus": {
+        const server = await serverById(cb.id);
+        if (!server) { await showMenu(chatId, messageId); return; }
+        await showServer(chatId, messageId, server, "", [
+          [{ text: T("btn_connect"), callback_data: callbackData("conn", server.id) }],
+          [{ text: T("btn_back_profile"), callback_data: callbackData("prof", server.id) }],
+        ]);
+        return;
+      }
+      case "pfiles": {
+        const server = await serverById(cb.id);
+        if (!server) { await showMenu(chatId, messageId); return; }
         await store.setState({ step: "ready", serverId: server.id });
-        await showServer(chatId, messageId, server);
+        selectedServerId = server.id;
+        await showFiles(chatId, messageId, server, server.cwd || ".");
+        return;
+      }
+      case "psessions": {
+        const server = await serverById(cb.id);
+        if (!server) { await showMenu(chatId, messageId); return; }
+        // Global open-sessions list; viewing selects nothing.
+        await showSessions(chatId, messageId, server.id);
+        return;
+      }
+      case "psettings": {
+        const server = await serverById(cb.id);
+        if (!server) { await showMenu(chatId, messageId); return; }
+        // Display settings are global, not this server's;
+        // Back still returns to this profile.
+        await showSettings(chatId, messageId, server.id);
+        return;
+      }
+      case "pdelete": {
+        const server = await serverById(cb.id);
+        if (!server) { await showMenu(chatId, messageId); return; }
+        await store.setState({
+          step: "del_confirm", serverId: server.id, ts: Date.now(),
+        });
+        await ask(chatId, messageId, T("delete_ask", server.name), [[
+          { text: T("btn_delete_yes"), callback_data: callbackData("delok", server.id) },
+          { text: T("btn_no"), callback_data: callbackData("prof", server.id) },
+        ]]);
+        return;
+      }
+      case "homesearch":
+        await store.setState({ step: "home_search", ts: Date.now() });
+        await ask(chatId, messageId, T("home_search_ask"));
+        return;
+      case "homeimport":
+        await store.setState({
+          step: "importsv_file", serverId: state?.serverId ?? null,
+          ts: Date.now(),
+        });
+        await ask(chatId, messageId, T("importsv_ask_file"));
+        return;
+      case "srv": {
+        // Back/view ONLY (incl. old cards): cached summary, no
+        // session, no SSH, no selection change. Connect is the
+        // separate explicit "conn" action below.
+        const server = await serverById(cb.id);
+        if (!server) { await showMenu(chatId, messageId); return; }
+        if (["hostkey_confirm", "del_confirm"].includes(state?.step) &&
+            state.serverId === server.id) {
+          await discardFlow(chatId, state);
+          await store.setState({ step: "home" });
+          selectedServerId = null;
+          await showProfile(chatId, messageId, server);
+          return;
+        }
+        await showProfile(chatId, messageId, server);
+        return;
+      }
+      case "conn": {
+        // The ONLY button that connects: reuse newest open tab
+        // or open a fresh session. Only the session card shows;
+        // no second server-info card, profile card removed.
+        const server = await serverById(cb.id);
+        if (!server) { await showMenu(chatId, messageId); return; }
+        const sess = await openSession(chatId, server);
+        if (!sess) return;
+        await rememberRecent(server.id);
+        if (messageId && messageId !== sess.outputMessageId) {
+          try { await tg.deleteMessage(chatId, messageId); }
+          catch { /* gone */ }
+        }
         return;
       }
       case "favnew": {
@@ -6114,9 +7216,15 @@ export function createBot({
         const fav = await store.getFavorite(cb.id);
         if (!fav) { await showMenu(chatId, messageId); return; }
         const server = await serverById(fav.server_id);
-        await store.deleteFavorite(cb.id);
-        if (server) await showFavorites(chatId, messageId, server, T("fav_removed"));
-        else await showMenu(chatId, messageId);
+        if (!server) { await showMenu(chatId, messageId); return; }
+        const command = await decryptCommand(fav.command_enc, `fav:${fav.id}`);
+        await askConfirm(chatId, messageId, {
+          step: "favdel_confirm", serverId: server.id,
+          hold: { favId: fav.id },
+          html: esc(T("fav_delete_ask",
+            sanitizeText(maskSecrets(command ?? ""), 60))),
+          yesText: T("btn_delete_yes"),
+        });
         return;
       }
       case "snip": {
@@ -6132,11 +7240,13 @@ export function createBot({
         const row = await store.getSnippet(cb.id);
         if (!row) { await showMenu(chatId, messageId); return; }
         const server = await serverById(row.server_id);
-        await store.deleteSnippet(cb.id);
-        if (server) {
-          await showSnippets(chatId, messageId, server,
-            T("snip_removed", row.name));
-        } else await showMenu(chatId, messageId);
+        if (!server) { await showMenu(chatId, messageId); return; }
+        await askConfirm(chatId, messageId, {
+          step: "snipdel_confirm", serverId: server.id,
+          hold: { snipId: row.id, name: row.name },
+          html: esc(T("snip_delete_ask", row.name)),
+          yesText: T("btn_delete_yes"),
+        });
         return;
       }
       case "hist": {
@@ -6208,7 +7318,8 @@ export function createBot({
           return;
         }
         const server = await serverById(state.serverId);
-        const saved = await decryptJson(state.command_enc, credKey, "danger");
+        const saved = await decryptJson(
+          state.command_enc, credKey, `danger:${state.nonce}`);
         // One-time: burn the confirmation before running.
         await store.setState(server ? { step: "ready", serverId: server.id } : null);
         if (!server || !saved?.command) { await showMenu(chatId, messageId); return; }
@@ -6293,24 +7404,41 @@ export function createBot({
           }
         }
         for (const [num, meta] of [...deadSessions]) {
-          if (meta.serverId === cb.id) deadSessions.delete(num);
+          if (meta.serverId === cb.id ||
+              dependents.includes(meta.serverId)) {
+            deadSessions.delete(num);
+          }
         }
         await persistSessionMeta().catch(() => {});
         lastTranscripts.delete(cb.id);
-        if (followState?.serverId === cb.id) await stopFollow("stopped");
+        if (followState?.serverId === cb.id ||
+            dependents.includes(followState?.serverId)) {
+          await stopFollow("stopped");
+        }
+        if (selectedServerId === cb.id) selectedServerId = null;
         await store.deleteServer(cb.id);
         await store.setState(null);
         await showMenu(chatId, messageId, T("deleted_ok"));
         return;
       }
       case "hkok": {
-        if (state?.step !== "hostkey_confirm" || state.serverId !== cb.id) return;
-        const server = await serverById(cb.id);
+        // Bound to this exact confirmation card by nonce: an old
+        // card's button must not accept a newer fingerprint the
+        // owner never saw on that card (round 40-5).
+        if (state?.step !== "hostkey_confirm" || !state.serverId ||
+            state.nonce !== cb.id) return;
+        if (!FINGERPRINT_RE.test(state.fingerprint ?? "")) {
+          await store.setState(null);
+          await showMenu(chatId, messageId, T("flow_expired"));
+          return;
+        }
+        const server = await serverById(state.serverId);
         if (!server) { await showMenu(chatId, messageId); return; }
-        await store.updateHostFingerprint(cb.id, state.fingerprint);
+        await store.updateHostFingerprint(server.id, state.fingerprint);
         server.host_fingerprint = state.fingerprint;
-        const saved = await decryptJson(state.command_enc, credKey, "hostkey");
-        await store.setState({ step: "ready", serverId: cb.id });
+        const saved = await decryptJson(
+          state.command_enc, credKey, `hostkey:${state.nonce}`);
+        await store.setState({ step: "ready", serverId: server.id });
         if (saved?.kind === "session") {
           await openSession(chatId, server, {
             forceNew: true, slot: saved.slot ?? null,
@@ -6327,7 +7455,7 @@ export function createBot({
               ? saved.maskValues : [],
           });
         } else {
-          await showServer(chatId, messageId, server, T("hostkey_saved"));
+          await showProfile(chatId, messageId, server, esc(T("hostkey_saved")));
         }
         return;
       }
@@ -6375,12 +7503,12 @@ export function createBot({
       }
       case "sesspick": {
         const sess = sessions.get(cb.id);
-        if (!sess || sess.closing) { await showSessions(chatId, messageId); return; }
+        if (!sess || sess.closing) { await showSessions(chatId, messageId, sess?.serverId ?? null); return; }
         activeSessionId = sess.uid;
         touchSession(sess, { input: true });
         await store.setState({ step: "ready", serverId: sess.serverId });
         await persistSessionMeta().catch(() => {});
-        await showSessions(chatId, messageId);
+        await showSessions(chatId, messageId, sess.serverId);
         return;
       }
       case "sessclose": {
@@ -6388,11 +7516,12 @@ export function createBot({
         if (sess && !sess.closing) {
           await closeSession(sess, "closed", { notify: false });
         }
-        await showSessions(chatId, messageId);
+        await showSessions(chatId, messageId, sess?.serverId ?? null);
         return;
       }
       case "lang": {
-        await setLanguage(chatId, messageId, cb.lang);
+        await setLanguage(chatId, messageId, cb.lang,
+          { preserveFlow: Boolean(inProgress) });
         return;
       }
       case "set": {
@@ -6400,7 +7529,8 @@ export function createBot({
         if (!next) return;
         settings = next;
         await store.setSettings(settings);
-        await showSettings(chatId, messageId);
+        await showSettings(chatId, messageId,
+          cb.back === "home" ? null : cb.back);
         return;
       }
       case "jumpnone": {
@@ -6451,7 +7581,7 @@ export function createBot({
         const confirmSteps = [
           "mux_kill", "upload_overwrite", "edit_write",
           "genkey_install", "genkey_use", "restore_confirm",
-          "importsv_confirm",
+          "importsv_confirm", "favdel_confirm", "snipdel_confirm",
         ];
         if (!confirmSteps.includes(state?.step) ||
             state.nonce !== cb.id) return;
@@ -6495,6 +7625,17 @@ export function createBot({
           return;
         }
         if (!server) { await showMenu(chatId, messageId); return; }
+        if (state.step === "favdel_confirm") {
+          await store.deleteFavorite(hold.favId);
+          await showFavorites(chatId, messageId, server, T("fav_removed"));
+          return;
+        }
+        if (state.step === "snipdel_confirm") {
+          await store.deleteSnippet(hold.snipId);
+          await showSnippets(chatId, messageId, server,
+            T("snip_removed", hold.name));
+          return;
+        }
         if (state.step === "mux_kill") {
           const cred = await getCred(chatId, server);
           if (!cred) return;
@@ -6522,7 +7663,7 @@ export function createBot({
           } catch (err) {
             await editOrSend(chatId, messageId, [
               T("mux_failed", esc(server.name)),
-              esc(sshErrorText(err)),
+              sshErrorHtml(err),
             ].join("\n"), null);
           }
           return;
@@ -6530,6 +7671,41 @@ export function createBot({
         if (state.step === "upload_overwrite") {
           const cred = await getCred(chatId, server);
           if (!cred) return;
+          // The file the owner approved replacing must still be
+          // that file: changed size/hash (or no longer regular)
+          // since the card means write nothing (round 40-14).
+          try {
+            const stat = await ssh.statPath(
+              cred, hold.path, fileOpts(chatId, server, cred));
+            await maybePin(server, cred, stat);
+            let changed = !stat.isFile ||
+              Boolean(stat.isSymlink) !== Boolean(hold.wasSymlink) ||
+              (hold.expectedSize !== null &&
+                hold.expectedSize !== undefined &&
+                stat.size !== hold.expectedSize);
+            if (!changed) {
+              // Fail closed on a missing hash either side: an
+              // unverifiable target is never overwritten.
+              const nowSha = await ssh.remoteSha256(
+                cred, hold.path, fileOpts(chatId, server, cred))
+                .catch(() => null);
+              changed = !hold.expectedSha || !nowSha ||
+                nowSha !== hold.expectedSha;
+            }
+            if (changed) {
+              await editOrSend(chatId, messageId, [
+                T("edit_changed"),
+                T("file_path"), `<pre>${esc(hold.path)}</pre>`,
+              ].join("\n"), null, { card: false });
+              return;
+            }
+          } catch (err) {
+            await editOrSend(chatId, messageId, [
+              T("upload_failed", esc(server.name)),
+              sshErrorHtml(err),
+            ].join("\n"), null, { card: false });
+            return;
+          }
           await doUpload(chatId, server, cred, hold.path, hold.bytes,
             messageId);
           return;
@@ -6560,7 +7736,7 @@ export function createBot({
   // input must not overtake them and land in the wrong shell.
   let queuedSwitches = 0;
   const SWITCH_COMMANDS = new Set([
-    "session", "newsession", "servers", "menu", "start",
+    "session", "newsession", "servers", "menu", "start", "home", "exit",
     "addserver", "deleteserver", "language", "lang", "cancel",
     "keepalive", "settings", "snippets", "snippet", "snip",
     "history", "security", "follow", "stopfollow", "tag",
@@ -6568,9 +7744,19 @@ export function createBot({
     "tmux", "download", "upload", "edit", "alerts", "all", "group",
     "genkey", "backup", "restore", "importsv", "schedule",
   ]);
+  // Every state-changing callback: fast-path shell input must
+  // not overtake any of these and land in the wrong place.
   const SWITCH_CALLBACKS = new Set([
-    "sesspick", "sessclose", "srv", "dangerok", "delok", "hkok",
-    "menu", "cancel", "add", "lang",
+    "sesspick", "sessclose", "srv", "dangerok", "dangercancel",
+    "delok", "hkok", "menu", "cancel", "add", "lang",
+    "conn", "prof", "pstatus", "pfiles", "psessions", "psettings",
+    "pdelete", "set", "confirmok", "confirmcancel",
+    "restore_replace", "restore_merge", "fav", "favnew", "favdel",
+    "snip", "snipdel", "hist", "homesearch", "homeimport",
+    "refresh", "homepage", "help", "portdef", "authpw", "authkey",
+    "authfile", "authgenkey", "genkeypick", "sudoyes", "sudono",
+    "addok", "jumpnone", "jumppick",
+    "fgo", "fdl", "fview", "fpage", "fup", "fback",
   ]);
   function isSwitchUpdate(update) {
     const cbData = update?.callback_query?.data;
@@ -6578,8 +7764,9 @@ export function createBot({
       return SWITCH_CALLBACKS.has(cbData.split(":")[1]);
     }
     const match = (update?.message?.text ?? "").trim()
-      .match(/^\/([a-z]+)(?:@[A-Za-z0-9_]+)?(?:\s|$)/);
-    return Boolean(match && SWITCH_COMMANDS.has(match[1]));
+      .match(/^\/([a-z]+(?:_[a-z0-9]+)?)(?:@[A-Za-z0-9_]+)?(?:\s|$)/);
+    return Boolean(match && (SWITCH_COMMANDS.has(match[1])
+      || /^[csfngd]_[a-z0-9]{6,}$/.test(match[1])));
   }
   // Bounded queue: a flood must not grow an unbounded promise
   // chain (each entry pins its update) or bury the owner's real
@@ -6589,7 +7776,19 @@ export function createBot({
   let queuedCount = 0;
   const MAX_QUEUED_UPDATES = 100;
   function enqueue(update, opts) {
-    if (queuedCount >= MAX_QUEUED_UPDATES) return Promise.resolve();
+    if (queuedCount >= MAX_QUEUED_UPDATES) {
+      // A stranger flood filling the queue must not drop the
+      // owner's own switch command behind it (the typed line
+      // after it would land in the previous shell). The owner
+      // gets a bounded overflow lane; their rate limit and the
+      // flood gate still bound it (round 40-22).
+      const sender = update?.message?.from?.id ??
+        update?.callback_query?.from?.id;
+      if (ownerCache === null || sender !== ownerCache ||
+          queuedCount >= MAX_QUEUED_UPDATES + 60) {
+        return Promise.resolve();
+      }
+    }
     queuedCount += 1;
     const switching = isSwitchUpdate(update);
     if (switching) queuedSwitches += 1;
@@ -6637,26 +7836,63 @@ export function createBot({
     return rateChain;
   }
 
+  const ackedCallbacks = new Set();
+  // Control/bot commands are never a 2FA answer: /ctrlc during
+  // a keyboard-interactive prompt must reach the shell, and
+  // /cancel is handled as the KI cancel inside handleKiAnswer.
+  function isKiControlText(text) {
+    const m = String(text ?? "").trim()
+      .match(/^\/([a-z]+(?:_[a-z0-9]+)?)(?:@[A-Za-z0-9_]+)?(?:\s|$)/);
+    return Boolean(m && m[1] !== "cancel" &&
+      (CONTROL_BYTES[m[1]] || BOT_COMMAND_NAMES.includes(m[1]) ||
+        m[1] === "lang" || m[1] === "home" ||
+        /^[csfngd]_[a-z0-9]{6,}$/.test(m[1])));
+  }
+
   function handleUpdate(update) {
     const message = update?.message;
-    const fromId = message?.from?.id ?? update?.callback_query?.from?.id;
+    const fromId = message?.from?.id ??
+      update?.edited_message?.from?.id ??
+      update?.callback_query?.from?.id;
     if (!floodOk(fromId)) return Promise.resolve();
-    if (pendingKi && typeof message?.text === "string") {
-      return handleKiAnswer(update);
+    // Early callback ack for the known owner: the tap spinner
+    // stops now, not after the queued handler runs.
+    const cbq = update?.callback_query;
+    if (cbq && ownerCache !== null && cbq.from?.id === ownerCache &&
+        cbq.message?.chat?.id === ownerCache) {
+      ackedCallbacks.add(cbq.id);
+      tg.answerCallback(cbq.id).catch?.(() => {});
+    }
+    if (pendingKi && typeof message?.text === "string" &&
+        message.chat?.id === message.from?.id &&
+        !isKiControlText(message.text)) {
+      // Claim synchronously when the sender is the known owner
+      // so a second message in the same tick cannot also be
+      // consumed (and deleted) as the answer.
+      if (ownerCache !== null && message.from.id === ownerCache) {
+        const entry = pendingKi;
+        pendingKi = null;
+        return handleKiAnswer(update, entry);
+      }
+      if (ownerCache === null) return handleKiAnswer(update, null);
     }
     // Live-session input and control keys bypass the serialized
     // queue: /ctrlc must reach the shell even while another update
     // (a long one-shot command, a summary gather) is still running.
     if (activeSession() &&
         message?.chat?.type === "private" &&
+        message.chat.id === message.from?.id &&
         typeof message.text === "string") {
       const match = message.text.trim()
-        .match(/^\/([a-z]+)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?$/);
+        .match(/^\/([a-z]+(?:_[a-z0-9]+)?)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?$/);
       const isControl = match &&
         (match[1] === "endsession" || CONTROL_BYTES[match[1]]);
       const isKnown = match &&
-        (BOT_COMMAND_NAMES.includes(match[1]) || match[1] === "lang");
-      if ((isControl || (!isKnown && !looksLikeSecret(message.text))) &&
+        (BOT_COMMAND_NAMES.includes(match[1]) || match[1] === "lang" ||
+          match[1] === "home" ||
+          /^[csfngd]_[a-z0-9]{6,}$/.test(match[1]));
+      if ((isControl || (!isKnown && !looksLikeSecret(message.text) &&
+            !isSetupCodeText(message.text))) &&
           queuedSwitches === 0) {
         return handleSessionFastUpdate(update, match?.[1] ?? null);
       }
@@ -6669,7 +7905,8 @@ export function createBot({
     // Owner check before duplicate persistence: stranger spam
     // must not write kv.
     const owner = await cachedOwner();
-    if (owner === null || message.from?.id !== owner) return;
+    if (owner === null || message.from?.id !== owner ||
+        message.chat?.id !== owner) return;
     if (await isDuplicate(update)) return;
     await loadLanguage();
     await loadSettings();
@@ -6680,6 +7917,13 @@ export function createBot({
       // Control/close changes shell context: burn any pending
       // dangerous confirmation so it cannot run afterwards.
       const st = await store.getState();
+      // At home a control key is shell input with no shell in
+      // front of it: queue it so the home card answers, instead
+      // of writing to the background session from the fast path.
+      if (st?.step === "home" && CONTROL_BYTES[commandName]) {
+        return enqueue(update,
+          { alreadyDeduped: true, alreadyRated: true });
+      }
       if (st?.step === "danger_confirm") {
         await store.setState(
           st.serverId ? { step: "ready", serverId: st.serverId } : null);
@@ -6688,6 +7932,15 @@ export function createBot({
             await tg.deleteMessage(message.chat.id, st.confirmMessageId);
           } catch { /* gone */ }
         }
+      }
+      // A control key belongs to the selected server's shell:
+      // if the place state names another server than the active
+      // session, queue it so the queued path can refuse instead
+      // of writing to the wrong server (round 40-9).
+      if (CONTROL_BYTES[commandName] && st?.step === "ready" &&
+          st.serverId && st.serverId !== sess.serverId) {
+        return enqueue(update,
+          { alreadyDeduped: true, alreadyRated: true });
       }
     }
     if (commandName === "endsession") {
@@ -6727,7 +7980,11 @@ export function createBot({
   let updateIdChain = Promise.resolve();
   async function isDuplicate(update) {
     const id = update?.update_id;
-    if (typeof id !== "number") return false;
+    if (id === undefined || id === null) return false;
+    // A crafted huge/fractional id must not poison the persisted
+    // baseline: after a restart every real update would sit at
+    // or below it and be dropped as a replay forever (round 40-26).
+    if (!Number.isSafeInteger(id) || id <= 0 || id > 1e15) return true;
     if (seenUpdateIds.has(id) || id <= evictedUpdateFloor) return true;
     seenUpdateIds.add(id);
     if (seenUpdateIds.size > 1000) {
@@ -6737,7 +7994,11 @@ export function createBot({
     }
     if (updateBaseline === null) {
       updateBaselinePromise ??= store.kvGet("last_update_id")
-        .then((v) => Number(v ?? 0) || 0)
+        .then((v) => {
+          const n = Number(v ?? 0) || 0;
+          // Recover from a baseline poisoned before the id check.
+          return Number.isSafeInteger(n) && n > 0 && n <= 1e15 ? n : 0;
+        })
         .catch(() => 0);
       updateBaseline = await updateBaselinePromise;
       highestUpdateId = Math.max(highestUpdateId, updateBaseline);
@@ -6753,15 +8014,27 @@ export function createBot({
     return false;
   }
 
-  async function handleKiAnswer(update) {
+  async function handleKiAnswer(update, claimed = null) {
     const message = update.message;
     const owner = await cachedOwner();
-    if (message.from?.id !== owner || message.chat?.type !== "private") return;
-    if (await isDuplicate(update)) return;
-    const pending = pendingKi;
-    pendingKi = null;
+    if (message.from?.id !== owner || message.chat?.type !== "private" ||
+        message.chat.id !== owner) {
+      // A stranger must not cancel the owner's prompt: hand the
+      // synchronously claimed slot back.
+      if (claimed && !pendingKi) pendingKi = claimed;
+      return;
+    }
+    // Claim synchronously (no await between check and clear):
+    // two answers racing must resolve the prompt exactly once.
+    const pending = claimed ?? pendingKi;
+    if (!claimed) pendingKi = null;
+    if (!pending) return;
+    if (await isDuplicate(update)) {
+      if (!pendingKi) pendingKi = pending;
+      return;
+    }
     const text = message.text.trim();
-    if (text === "/cancel") {
+    if (/^\/cancel(@[A-Za-z0-9_]+)?$/.test(text)) {
       pending.resolve(null);
       return;
     }
@@ -6773,8 +8046,28 @@ export function createBot({
   }
 
   function looksLikeSecret(text) {
-    return /BEGIN (OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY/.test(text ?? "") ||
-      /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-\S+)\s+[A-Za-z0-9+/=]{40,}/.test((text ?? "").trim());
+    const t = text ?? "";
+    return /BEGIN (OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY/.test(t) ||
+      /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-\S+)\s+[A-Za-z0-9+/=]{40,}/.test(t.trim()) ||
+      // A Telegram bot token pasted as a typed command must be
+      // deleted, never typed into a shell (round 40-3).
+      /\b\d{5,15}:[A-Za-z0-9_-]{30,80}\b/.test(t) ||
+      /\bAKIA[0-9A-Z]{16}\b/.test(t) ||
+      /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/.test(t) ||
+      /\bgithub_pat_[A-Za-z0-9_]{20,}/.test(t) ||
+      /\bxox[baprs]-[A-Za-z0-9-]{10,}/.test(t) ||
+      /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}/.test(t) ||
+      /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/.test(t) ||
+      /\bBearer\s+[A-Za-z0-9._-]{16,}/i.test(t) ||
+      // Credential-bearing command shapes (sshpass/docker
+      // login/mysql -p): never typed, never kept in history.
+      /\bsshpass\s+(?:-\S+\s+){0,3}-p\s*\S+/.test(t) ||
+      /\bdocker\s+login\b[^\n]{0,200}\s(?:-p|--password)(?:=|\s+)\S+/.test(t);
+  }
+
+  function isSetupCodeText(text) {
+    return typeof text === "string" && setupCode &&
+      setupCode.length >= 32 && timingSafeEqual(text.trim(), setupCode);
   }
 
   // A stranger (or a not-yet-claimed sender) who sends a private
@@ -6787,7 +8080,11 @@ export function createBot({
   async function deleteStrangerSecret(chatId, message) {
     if (!message) return;
     const isSecret = Boolean(message.document) ||
-      (typeof message.text === "string" && looksLikeSecret(message.text));
+      (typeof message.text === "string" &&
+        (looksLikeSecret(message.text) || isSetupCodeText(message.text))) ||
+      (typeof message.caption === "string" &&
+        (looksLikeSecret(message.caption) ||
+          isSetupCodeText(message.caption)));
     if (!isSecret) return;
     const fromId = message.from?.id;
     const now = Date.now();
@@ -6806,9 +8103,40 @@ export function createBot({
       { alreadyDeduped = false, alreadyRated = false } = {}) {
     const message = update?.message;
     const callback = update?.callback_query;
+    const edited = update?.edited_message;
+    if (edited) {
+      // Edits never execute, claim, or answer a flow. Their only
+      // job is secret hygiene: a message edited into a private
+      // key, bot token, or the setup code is deleted instead of
+      // sitting in chat history (round 40-3).
+      const eFrom = edited.from?.id;
+      const eChat = edited.chat;
+      if (!eFrom || !eChat || eChat.type !== "private" ||
+          eChat.id !== eFrom) return;
+      const ownerNow = await cachedOwner();
+      const secret = Boolean(edited.document) ||
+        looksLikeSecret(edited.text ?? "") ||
+        looksLikeSecret(edited.caption ?? "") ||
+        isSetupCodeText(edited.text ?? "") ||
+        isSetupCodeText(edited.caption ?? "");
+      if (!secret) return;
+      if (ownerNow !== null && eFrom === ownerNow) {
+        if (await isDuplicate(update)) return;
+        await loadLanguage();
+        await deleteUserMessage(eChat.id, edited.message_id);
+      } else {
+        await deleteStrangerSecret(eChat.id, edited);
+      }
+      return;
+    }
     const fromId = message?.from?.id ?? callback?.from?.id;
     const chat = message?.chat ?? callback?.message?.chat;
     if (!fromId || !chat || chat.type !== "private") return;
+    // In a real Telegram private chat the chat id is the user's
+    // id. A mismatch means a crafted update: the sender may be
+    // the owner, but replies, deletions and session output must
+    // never land in a different chat (round 40-1).
+    if (chat.id !== fromId) return;
     const chatId = chat.id;
 
     const owner = await cachedOwner();
@@ -6827,7 +8155,10 @@ export function createBot({
       // A key/file before claim can never be the claim code;
       // delete it like a stranger secret instead of leaving it.
       if (message?.document ||
-          (message?.text && looksLikeSecret(message.text))) {
+          (message?.text && looksLikeSecret(message.text)) ||
+          (message?.caption &&
+            (looksLikeSecret(message.caption) ||
+              isSetupCodeText(message.caption)))) {
         await deleteStrangerSecret(chatId, message);
         return;
       }
@@ -6847,14 +8178,40 @@ export function createBot({
       }
       return;
     }
+    if (callback && !ackedCallbacks.has(callback.id)) {
+      ackedCallbacks.add(callback.id);
+      if (ackedCallbacks.size > 500) ackedCallbacks.clear();
+      tg.answerCallback(callback.id).catch?.(() => {});
+    }
     if (!alreadyRated && !(await ownerRateOk(fromId))) return;
     await ensureCommands();
     // The owner's command messages stay in the chat. Only the
     // secret-bearing paths below (credentials, key file, 2FA
     // answers, claim code) delete their message.
+    if (message && (isSetupCodeText(message.text ?? "") ||
+        isSetupCodeText(message.caption ?? "") ||
+        looksLikeSecret(message.caption ?? ""))) {
+      // The setup code after claim, or a secret in a photo/video
+      // caption, is not a command: delete it and run nothing.
+      // Secret-entry steps are exempt — there the value is the
+      // credential the owner was asked for and is already
+      // deleted by that step (round 40-2/3).
+      const earlyState = await store.getState().catch(() => null);
+      const secretEntry = ["password", "key", "passphrase",
+        "sudo_password", "backup_pw", "backup_pw2", "restore_pw",
+        "importsv_pw", "importsv_vault_pw", "env_value",
+        "snip_vars", "edit_wait"].includes(earlyState?.step);
+      if (!secretEntry) {
+        await deleteUserMessage(chatId, message.message_id);
+        await editOrSend(chatId, null,
+          isSetupCodeText(message.text ?? "") ||
+            isSetupCodeText(message.caption ?? "")
+            ? T("setup_code_deleted") : T("stray_secret"), null);
+        return;
+      }
+    }
 
     if (callback) {
-      await tg.answerCallback(callback.id);
       await handleCallback(chatId, callback.message?.message_id ?? null, callback.data);
       return;
     }
@@ -6862,10 +8219,18 @@ export function createBot({
 
     let state = await store.getState();
     const commandMatch = (message.text ?? "").trim()
-      .match(/^\/([a-z]+)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?$/);
+      .match(/^\/([a-z]+(?:_[a-z0-9]+)?)(?:@[A-Za-z0-9_]+)?(?:\s+([\s\S]*))?$/);
+    if (commandMatch?.[1] === "home") {
+      // /home is deleted, not an alias: only /start opens the
+      // home space. Answer unknown and change nothing — in
+      // particular it must never reach a live shell as input.
+      await editOrSend(chatId, null, T("unknown_command"), null);
+      return;
+    }
     if (commandMatch &&
         (BOT_COMMAND_NAMES.includes(commandMatch[1]) ||
-         commandMatch[1] === "lang")) {
+         commandMatch[1] === "lang" ||
+         /^[csfngd]_[a-z0-9]{6,}$/.test(commandMatch[1]))) {
       const fresh = state?.ts && Date.now() - state.ts > 30 * 60000 &&
         state.step !== "ready" ? null : state;
       await handleBotCommand(
@@ -6913,9 +8278,24 @@ export function createBot({
     }
     const text = (message.text ?? "").trim();
 
-    if (message.document && state?.step !== "key") {
-      if (state?.step === "importsv_file" ||
-          state?.step === "importsv_hosts_file") {
+    // A document captioned /importsv is an import, whatever the
+    // current step (even the key-file step or an explicit
+    // upload wait): the caption is the owner's stated intent.
+    const captionImport = Boolean(message.document) &&
+      /^\s*\/importsv(?:@[A-Za-z0-9_]+)?\s*$/
+        .test(message.caption ?? "");
+    if (message.document && (state?.step !== "key" || captionImport)) {
+      // Every import step intercepts the document — file, hosts
+      // file, password, vault password and confirm alike. A
+      // document sent mid-import (or captioned /importsv) starts
+      // that file's import fresh; it must never fall through to
+      // the ready-state server upload or a stray-file refusal.
+      if (captionImport ||
+          (typeof state?.step === "string" &&
+            state.step.startsWith("importsv_"))) {
+        if (state?.step !== "importsv_hosts_file" && state?.nonce) {
+          holdDrop(state.nonce);
+        }
         await deleteUserMessage(chatId, message.message_id);
         let bytes = await tg.downloadFileBytes(
           message.document.file_id, MAX_BACKUP_BYTES);
@@ -6929,11 +8309,11 @@ export function createBot({
             kind = classifySvBytes(bytes);
           }
         }
-        if (state.step === "importsv_file") {
+        if (state?.step !== "importsv_hosts_file") {
           if (kind === "sealed") {
             const nonce = holdPut({ bytes });
             await store.setState({
-              step: "importsv_pw", serverId: state.serverId ?? null,
+              step: "importsv_pw", serverId: state?.serverId ?? null,
               nonce, attempts: 0, ts: Date.now(),
             });
             await ask(chatId, null, T("importsv_ask_password"));
@@ -6941,17 +8321,25 @@ export function createBot({
           }
           if (kind === "targz" || kind === "zip" || kind === "tar") {
             if (await importSvArchive(
-                chatId, state.serverId ?? null, bytes, kind)) return;
+                chatId, state?.serverId ?? null, bytes, kind)) return;
           } else if (kind === "hosts" || kind === "export") {
             const text = new TextDecoder().decode(bytes);
             const hosts = kind === "hosts"
               ? parseSvHosts(text) : parseSvExport(text);
             if (hosts?.length) {
-              await importSvPlan(chatId, state.serverId ?? null,
+              await importSvPlan(chatId, state?.serverId ?? null,
                 { hosts });
               return;
             }
           }
+          // Stay in the import flow for the next file: a bad
+          // file (or a reset from a later step) must not leave
+          // a stale password/confirm state behind it.
+          await store.setState({
+            step: "importsv_file",
+            serverId: state?.serverId ?? null,
+            ts: Date.now(),
+          });
           await ask(chatId, null,
             `${T("importsv_bad_file")}\n${svDiagnostic(bytes)}`);
           return;
@@ -7036,6 +8424,53 @@ export function createBot({
         await editReceive(chatId, server, state, bytes);
         return;
       }
+      // A sealed sv backup/vault is secret-bearing and
+      // unambiguous: it must enter the import flow, never land
+      // on the selected server as a plain upload. This guards
+      // the implicit ready-state upload (and a lost/expired
+      // import state); an explicit /upload (upload_wait) is the
+      // owner's stated intent and is left alone. Screenshot
+      // 2026-12-20: the .svbak was saved to /root on the server.
+      let preBytes = null;
+      if (state?.step !== "upload_wait") {
+        const fileName = (message.document.file_name ?? "")
+          .toLowerCase();
+        const namedSvBak = fileName.endsWith(".svbak");
+        const size = message.document.file_size;
+        if (namedSvBak || typeof size !== "number" ||
+            size <= MAX_BACKUP_BYTES) {
+          preBytes = await tg.downloadFileBytes(
+            message.document.file_id, MAX_BACKUP_BYTES);
+        }
+        let kind = preBytes ? classifySvBytes(preBytes) : null;
+        if (kind === "base64") {
+          const inner = unwrapBase64Bytes(preBytes);
+          if (inner && classifySvBytes(inner) === "sealed") {
+            preBytes = inner;
+            kind = "sealed";
+          }
+        }
+        if (namedSvBak || kind === "sealed") {
+          await deleteUserMessage(chatId, message.message_id);
+          if (kind !== "sealed" || !preBytes) {
+            await store.setState({
+              step: "importsv_file",
+              serverId: state?.serverId ?? null,
+              ts: Date.now(),
+            });
+            await ask(chatId, null,
+              `${T("importsv_bad_file")}\n${svDiagnostic(preBytes)}`);
+            return;
+          }
+          const nonce = holdPut({ bytes: preBytes });
+          await store.setState({
+            step: "importsv_pw", serverId: state?.serverId ?? null,
+            nonce, attempts: 0, ts: Date.now(),
+          });
+          await ask(chatId, null, T("importsv_ask_password"));
+          return;
+        }
+      }
       if (state?.step === "upload_wait" ||
           (state?.step === "ready" && state.serverId)) {
         const server = await store.getServer(state.serverId);
@@ -7046,7 +8481,8 @@ export function createBot({
           return;
         }
         await uploadFlow(chatId, server, message,
-          state.step === "upload_wait" ? (state.target ?? "") : "");
+          state.step === "upload_wait" ? (state.target ?? "") : "",
+          preBytes);
         return;
       }
       await deleteUserMessage(chatId, message.message_id);
@@ -7082,7 +8518,8 @@ export function createBot({
 
     if (state && ["danger_confirm", "hostkey_confirm", "del_confirm",
         "mux_kill", "upload_overwrite", "edit_write", "genkey_install",
-        "genkey_use", "restore_confirm", "importsv_confirm"]
+        "genkey_use", "restore_confirm", "importsv_confirm",
+        "favdel_confirm", "snipdel_confirm"]
         .includes(state.step) && message.text) {
       if (state.nonce) holdDrop(state.nonce);
       if (state.confirmMessageId) {
@@ -7092,10 +8529,17 @@ export function createBot({
       const server = state.serverId ? await store.getServer(state.serverId) : null;
       await store.setState(server ? { step: "ready", serverId: server.id } : null);
       if (server) {
-        await showServer(chatId, null, server, T("confirm_cancelled"));
+        await showProfile(chatId, null, server, esc(T("confirm_cancelled")));
       } else {
         await showMenu(chatId, null, T("confirm_cancelled_short"));
       }
+      return;
+    }
+
+    if (state?.step === "home_search" && message.text) {
+      await store.setState({ step: "home", filter: message.text.trim() });
+      selectedServerId = null;
+      await showMenu(chatId, null, "", false, message.text.trim());
       return;
     }
 
@@ -7179,7 +8623,7 @@ export function createBot({
         return;
       }
       const payload = validateBackupPayload(
-        await decryptBackup(hold.text, message.text));
+        await decryptBackup(hold.text, message.text, pbkdf2Runner));
       if (!payload) {
         state.attempts = (state.attempts ?? 0) + 1;
         if (state.attempts >= 3) {
@@ -7204,6 +8648,7 @@ export function createBot({
       await editOrSend(chatId, await trackedCard(chatId), [
         T("restore_summary", payload.servers.length,
           payload.genKeys.length),
+        ...importSummaryLines(payload.servers),
         T("restore_replace_note"),
         T("restore_merge_note"),
       ].join("\n"), [[
@@ -7241,7 +8686,7 @@ export function createBot({
           return;
         }
         const opened = (await openSvSealedTolerant(
-          parts.vaultBytes, message.text)).result;
+          parts.vaultBytes, message.text, pbkdf2Runner)).result;
         if (opened?.kind === "vault") {
           holdDrop(state.nonce);
           await importSvBundle(chatId, state.serverId ?? null, {
@@ -7263,7 +8708,8 @@ export function createBot({
         await ask(chatId, null, T("importsv_wrong_vault_password"));
         return;
       }
-      const attempt = await openSvSealedTolerant(hold.bytes, message.text);
+      const attempt = await openSvSealedTolerant(
+        hold.bytes, message.text, pbkdf2Runner);
       const opened = attempt.ok ? attempt.result : null;
       if (!opened && attempt.reason !== "wrong-password") {
         holdDrop(state.nonce);
@@ -7303,7 +8749,8 @@ export function createBot({
         return;
       }
       if (!(await importSvArchive(chatId, state.serverId ?? null,
-          opened.bytes, "targz", message.text))) {
+          opened.bytes, classifySvBytes(opened.bytes) ?? "targz",
+          message.text))) {
         const server = state.serverId
           ? await store.getServer(state.serverId) : null;
         await store.setState(server
@@ -7351,9 +8798,10 @@ export function createBot({
       return;
     }
 
-    if (state && !["ready", "hostkey_confirm", "del_confirm", "danger_confirm",
+    if (state && !["ready", "home", "hostkey_confirm", "del_confirm", "danger_confirm",
         "mux_kill", "upload_overwrite", "edit_write", "genkey_install",
-        "genkey_use", "restore_confirm", "importsv_confirm"]
+        "genkey_use", "restore_confirm", "importsv_confirm",
+        "favdel_confirm", "snipdel_confirm"]
         .includes(state.step)) {
       if (state.step === "passphrase" && text === "-") {
         await deleteUserMessage(chatId, message.message_id);
@@ -7386,6 +8834,12 @@ export function createBot({
       return;
     }
 
+    if (message.text) {
+      await store.setState({ step: "home" });
+      selectedServerId = null;
+      await showMenu(chatId, null, T("home_typed"));
+      return;
+    }
     await showMenu(chatId);
   }
 

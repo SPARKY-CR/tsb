@@ -7,6 +7,11 @@
 // interpolated value is shell-quoted, and nothing is ever installed.
 
 import { sanitizeText, shellQuote } from "./security.js";
+import {
+  MAX_SNIPPET_VARS, isSafeEnvName, parseTags, snippetVariables,
+} from "./features.js";
+import { normalizeSettings } from "./settings.js";
+import { pbkdf2Sha256 } from "./pbkdf2.js";
 
 // ------------------------------------------------------------ caps
 // Download: Telegram sendDocument allows 50 MB, but a Worker has
@@ -127,11 +132,11 @@ export function parseMuxCommand(arg) {
 // hostile name cannot break parsing.
 export const MUX_PROBE_SCRIPT = [
   "if command -v tmux >/dev/null 2>&1; then echo __TMUX_YES__; " +
-    "tmux list-sessions -F '#{session_name} #{session_windows} #{session_attached}' 2>/dev/null | " +
+    "tmux list-sessions -F '#{session_name} #{session_windows} #{session_attached}' 2>/dev/null | head -n 101 | " +
     "while IFS= read -r line; do printf 'T %s\\n' \"$(printf %s \"$line\" | base64 | tr -d '\\n')\"; done; " +
     "else echo __TMUX_NO__; fi",
   "if command -v screen >/dev/null 2>&1; then echo __SCREEN_YES__; " +
-    "screen -ls 2>/dev/null | sed -n 's/^[[:space:]]*\\([0-9][0-9]*\\.[^[:space:]]*\\)[[:space:]]*(\\([^)]*\\))$/\\1 \\2/p' | " +
+    "screen -ls 2>/dev/null | head -n 200 | sed -n 's/^[[:space:]]*\\([0-9][0-9]*\\.[^[:space:]]*\\)[[:space:]]*(\\([^)]*\\))$/\\1 \\2/p' | " +
     "while IFS= read -r line; do printf 'S %s\\n' \"$(printf %s \"$line\" | base64 | tr -d '\\n')\"; done; " +
     "else echo __SCREEN_NO__; fi",
 ].join("\n");
@@ -157,7 +162,13 @@ export function parseMuxProbe(stdout) {
       } catch { continue; }
       const parts = decoded.split(/\s+/);
       if (t[0] === "T") {
-        const [name, windows, attached] = parts;
+        // Parse windows/attached from the RIGHT: a session named
+        // "work prod" must not be read as session "work" (which
+        // attach/kill would then target instead, round 40-19).
+        // The joined name then fails MUX_NAME_RE and is excluded.
+        const attached = parts.pop();
+        const windows = parts.pop();
+        const name = parts.join(" ");
         if (MUX_NAME_RE.test(name ?? "") && out.tmux.sessions.length < 100) {
           out.tmux.sessions.push({
             name,
@@ -376,7 +387,21 @@ export function evaluateAlerts(config, prevFiring, reading, opts = {}) {
   const suppressed = [];
   for (const kind of Object.keys(now)) {
     if (kind in prev) {
-      if (prevSuppressed.has(kind)) suppressed.push(kind);
+      if (prevSuppressed.has(kind)) {
+        // Suppression is a cooldown, not a gag forever: once the
+        // cooldown since the last sent alert expires, a still-
+        // firing kind alerts (and can later recover) normally
+        // instead of staying silent until it happens to clear
+        // (round 40-16).
+        const last = lastAlertAt[kind];
+        if (typeof last === "number" &&
+            nowMs - last < ALERT_COOLDOWN_MS) {
+          suppressed.push(kind);
+        } else {
+          alerts.push({ kind, value: now[kind] });
+          lastAlertAt[kind] = nowMs;
+        }
+      }
       continue;
     }
     const last = lastAlertAt[kind];
@@ -459,47 +484,62 @@ function parseCronField(field, lo, hi) {
 }
 
 function tehranParts(now) {
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Asia/Tehran", year: "numeric", month: "2-digit",
-    day: "2-digit", hour: "2-digit", minute: "2-digit",
-    weekday: "short", hourCycle: "h23",
-  }).formatToParts(new Date(now));
-  const get = (type) => parts.find((p) => p.type === type)?.value;
-  const dow = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }[
-    get("weekday")] ?? 0;
+  // Tehran is UTC+03:30 year-round (no DST since 2022), so wall
+  // time is plain offset arithmetic — no Intl call per minute.
+  const d = new Date(now + TEHRAN_OFFSET_MS);
   return {
-    year: Number(get("year")), month: Number(get("month")),
-    day: Number(get("day")), hour: Number(get("hour")),
-    minute: Number(get("minute")), dow,
+    year: d.getUTCFullYear(), month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(), hour: d.getUTCHours(),
+    minute: d.getUTCMinutes(), dow: d.getUTCDay(),
   };
 }
 
 // Tehran is UTC+03:30 year-round (no DST since 2022).
 const TEHRAN_OFFSET_MS = (3 * 60 + 30) * 60000;
 
-/** Next run strictly after `from` for a parsed spec. Missed runs
- * are skipped: the next run is always computed from now, never
- * caught up in a burst. */
+/** Next run strictly after `from` for a parsed spec, or null
+ * when the spec can never fire (e.g. cron on Feb 31). Missed
+ * runs are skipped: the next run is always computed from now,
+ * never caught up in a burst. The search walks Tehran days (not
+ * minutes) up to ~5 years, so a Feb-29 cron resolves to its
+ * real next leap day and an impossible date returns null
+ * instead of a null next_run that cron would treat as due
+ * immediately and then daily (round 40-18). */
 export function nextScheduleRun(spec, from = Date.now()) {
   if (!spec) return null;
   if (spec.kind === "every") return from + spec.intervalMs;
-  // Walk minute by minute in Tehran wall time (bounded: 40 days).
-  const start = Math.floor(from / 60000) * 60000 + 60000;
-  for (let t = start; t < start + 40 * 86400000; t += 60000) {
-    const p = tehranParts(t);
-    if (spec.kind === "daily") {
-      if (p.hour === spec.hour && p.minute === spec.minute) return t;
-    } else if (spec.kind === "cron") {
-      const [mins, hours, doms, months, dows] = spec.fields;
-      const dowOk = dows.includes(p.dow) || (p.dow === 0 && dows.includes(7));
-      // Standard cron: dom/dow are OR when both are restricted.
-      const domRestricted = doms.length < 31;
-      const dowRestricted = dows.length < 7;
-      const dayOk = domRestricted && dowRestricted
-        ? (doms.includes(p.day) || dowOk)
-        : (doms.includes(p.day) && dowOk);
-      if (mins.includes(p.minute) && hours.includes(p.hour) &&
-          months.includes(p.month) && dayOk) return t;
+  const p0 = tehranParts(from);
+  const atTehran = (dayOffset, hour, minute) =>
+    Date.UTC(p0.year, p0.month - 1, p0.day + dayOffset, hour, minute) -
+    TEHRAN_OFFSET_MS;
+  if (spec.kind === "daily") {
+    const today = atTehran(0, spec.hour, spec.minute);
+    return today > from ? today : atTehran(1, spec.hour, spec.minute);
+  }
+  if (spec.kind !== "cron") return null;
+  const [mins, hours, doms, months, dows] = spec.fields;
+  const sortedMins = [...mins].sort((a, b) => a - b);
+  const sortedHours = [...hours].sort((a, b) => a - b);
+  // Standard cron: dom/dow are OR when both are restricted.
+  const domRestricted = doms.length < 31;
+  const dowRestricted = dows.length < 7;
+  for (let dayOffset = 0; dayOffset <= 1830; dayOffset++) {
+    const date = new Date(Date.UTC(
+      p0.year, p0.month - 1, p0.day + dayOffset));
+    const month = date.getUTCMonth() + 1;
+    const day = date.getUTCDate();
+    const dow = date.getUTCDay();
+    if (!months.includes(month)) continue;
+    const dowOk = dows.includes(dow) || (dow === 0 && dows.includes(7));
+    const dayOk = domRestricted && dowRestricted
+      ? (doms.includes(day) || dowOk)
+      : (doms.includes(day) && dowOk);
+    if (!dayOk) continue;
+    for (const hour of sortedHours) {
+      for (const minute of sortedMins) {
+        const t = atTehran(dayOffset, hour, minute);
+        if (t > from) return t;
+      }
     }
   }
   return null;
@@ -602,14 +642,34 @@ export function installKeyScript(publicKey) {
   const line = String(publicKey ?? "").trim();
   if (!PUBLIC_KEY_RE.test(line)) return null;
   const q = shellQuote(line);
+  // Dedupe by key blob as well as exact line: the same key
+  // already present with options (from=/command= restrictions)
+  // or another comment must not gain a second, unrestricted
+  // line beside it (round 40-20).
+  const blob = shellQuote(` ${line.split(" ")[1]}`);
   return [
     "umask 077",
+    // A missing/relative HOME would aim the append at /.ssh or a
+    // cwd-relative path; a symlinked .ssh/authorized_keys would
+    // redirect the append (and chmod) onto another file. Refuse
+    // both instead of following them (round 40-20).
+    'case "$HOME" in /*) ;; *) exit 1 ;; esac',
+    'if [ -L "$HOME/.ssh" ]; then exit 1; fi',
     "mkdir -p -- \"$HOME/.ssh\" || exit 1",
     "chmod 700 -- \"$HOME/.ssh\" 2>/dev/null || true",
+    'if [ -L "$HOME/.ssh/authorized_keys" ]; then exit 1; fi',
     "touch -- \"$HOME/.ssh/authorized_keys\" || exit 1",
     "chmod 600 -- \"$HOME/.ssh/authorized_keys\" 2>/dev/null || true",
-    `if grep -qxF -- ${q} "$HOME/.ssh/authorized_keys" 2>/dev/null; then echo __KEY_EXISTS__; ` +
-      `else printf '%s\\n' ${q} >> "$HOME/.ssh/authorized_keys" && echo __KEY_ADDED__; fi`,
+    `if grep -qxF -- ${q} "$HOME/.ssh/authorized_keys" 2>/dev/null || ` +
+      `grep -qF -- ${blob} "$HOME/.ssh/authorized_keys" 2>/dev/null; ` +
+      "then echo __KEY_EXISTS__; else " +
+      // A last line without a trailing newline would merge the
+      // new key into it, corrupting that key and losing this
+      // one while still reporting success (round 40-20).
+      'if [ -s "$HOME/.ssh/authorized_keys" ] && ' +
+      '[ -n "$(tail -c 1 -- "$HOME/.ssh/authorized_keys")" ]; then ' +
+      "printf '\\n' >> \"$HOME/.ssh/authorized_keys\"; fi; " +
+      `printf '%s\\n' ${q} >> "$HOME/.ssh/authorized_keys" && echo __KEY_ADDED__; fi`,
   ].join("\n");
 }
 
@@ -618,46 +678,76 @@ export function installKeyScript(publicKey) {
 export const BACKUP_FORMAT = "ssh-bot-backup";
 // OWASP-recommended PBKDF2-HMAC-SHA256 work factor for new
 // backups; decryptBackup still accepts older files (100k floor).
+// Workers WebCrypto refuses >100k iterations, so derivation goes
+// through pbkdf2.js (chunked manual above the cap).
 const PBKDF2_ITERATIONS = 600000;
 export const MIN_BACKUP_PASSWORD_CHARS = 12;
 
-async function backupKey(password, salt) {
-  const material = await crypto.subtle.importKey(
-    "raw", new TextEncoder().encode(String(password)),
-    "PBKDF2", false, ["deriveKey"]);
-  return crypto.subtle.deriveKey(
-    { name: "PBKDF2", hash: "SHA-256", salt, iterations: PBKDF2_ITERATIONS },
-    material, { name: "AES-GCM", length: 256 }, false,
+async function backupKey(password, salt, iterations, runChunk) {
+  const raw = await pbkdf2Sha256(
+    String(password), salt, iterations, 32, runChunk);
+  return crypto.subtle.importKey(
+    "raw", raw, { name: "AES-GCM", length: 256 }, false,
     ["encrypt", "decrypt"]);
+}
+
+/** Whether a backup file (declared byte size, raw bytes, or its
+ * text) fits the restore cap. One helper for every check site —
+ * before download from Telegram's declared file_size, after
+ * download on the bytes, and inside decryptBackup on the text —
+ * so the cap cannot drift between them. Text is measured in
+ * UTF-8 bytes, not characters: a multibyte file must not slip
+ * past a byte cap by counting code units. Anything that is not
+ * a size, bytes or text does not fit. */
+export function isBackupWithinSizeCap(value) {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0 &&
+      value <= MAX_BACKUP_BYTES;
+  }
+  if (value instanceof Uint8Array) {
+    return value.length <= MAX_BACKUP_BYTES;
+  }
+  if (typeof value === "string") {
+    // UTF-8 bytes are never fewer than code units, so an
+    // over-cap character count is already over the byte cap.
+    if (value.length > MAX_BACKUP_BYTES) return false;
+    return new TextEncoder().encode(value).length <= MAX_BACKUP_BYTES;
+  }
+  return false;
 }
 
 /** Encrypts the export payload with a user password (PBKDF2 ->
  * AES-GCM). The file carries no plaintext secret: server
  * credentials live inside the ciphertext only. */
-export async function encryptBackup(payload, password) {
+export async function encryptBackup(payload, password, runChunk = null) {
   if (typeof password !== "string" ||
       password.length < MIN_BACKUP_PASSWORD_CHARS) {
     throw new Error("backup password too short");
   }
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await backupKey(password, salt);
+  const key = await backupKey(password, salt, PBKDF2_ITERATIONS, runChunk);
   const cipher = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv },
     key, new TextEncoder().encode(JSON.stringify(payload)));
-  return JSON.stringify({
+  const text = JSON.stringify({
     format: BACKUP_FORMAT, v: 1,
     kdf: { name: "PBKDF2", hash: "SHA-256", iterations: PBKDF2_ITERATIONS },
     salt: bytesToBase64(salt), iv: bytesToBase64(iv),
     ciphertext: bytesToBase64(new Uint8Array(cipher)),
   }, null, 2);
+  // Never hand out a backup restore would refuse for size.
+  if (!isBackupWithinSizeCap(text)) {
+    throw new Error("backup too large");
+  }
+  return text;
 }
 
 /** Decrypts a backup file. Returns the payload, or null for a
  * wrong password / corrupt / foreign file (one clean error). */
-export async function decryptBackup(text, password) {
+export async function decryptBackup(text, password, runChunk = null) {
   try {
-    if (typeof text !== "string" || text.length > MAX_BACKUP_BYTES) {
+    if (typeof text !== "string" || !isBackupWithinSizeCap(text)) {
       return null;
     }
     const env = JSON.parse(text);
@@ -669,12 +759,7 @@ export async function decryptBackup(text, password) {
     const salt = base64ToBytes(env.salt);
     const iv = base64ToBytes(env.iv);
     if (salt.length < 16 || salt.length > 64 || iv.length !== 12) return null;
-    const material = await crypto.subtle.importKey(
-      "raw", new TextEncoder().encode(String(password)),
-      "PBKDF2", false, ["deriveKey"]);
-    const key = await crypto.subtle.deriveKey(
-      { name: "PBKDF2", hash: "SHA-256", salt, iterations },
-      material, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+    const key = await backupKey(password, salt, iterations, runChunk);
     const plain = await crypto.subtle.decrypt(
       { name: "AES-GCM", iv }, key, base64ToBytes(env.ciphertext));
     return JSON.parse(new TextDecoder().decode(plain));
@@ -689,6 +774,52 @@ const isStr = (v, max) => typeof v === "string" && v.length <= max;
  * anything is imported. Returns a cleaned payload or null. Host /
  * user / port / key checks happen in the bot with the same
  * validators the wizard uses. */
+function cleanSettings(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const normalized = normalizeSettings(raw);
+  const hasChoice = Object.keys(normalized).some(
+    (key) => raw[key] === normalized[key]);
+  return hasChoice ? normalized : null;
+}
+
+// Env names a restored backup must never auto-inject, beyond the
+// code-executing set isSafeEnvName already blocks: shell/session
+// identity, loader and interpreter hooks, and tool config that
+// turns a later innocent command into code execution. Restored
+// env is exported into every session and one-shot run, so a
+// crafted backup must not smuggle any of these past the
+// startup-command confirmation. Exact names are case-sensitive
+// (env names are); prefixes cover the families.
+const RESTORE_BLOCKED_ENV_NAMES = new Set([
+  "PATH", "HOME", "SHELL", "USER", "LOGNAME", "PWD", "OLDPWD",
+  "SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS", "SUDO_ASKPASS",
+  "DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+  "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME",
+  "RUBYOPT", "RUBYLIB", "PERL5OPT", "PERL5LIB", "CLASSPATH",
+  "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS",
+  "OPENSSL_CONF", "OPENSSL_MODULES", "KRB5_CONFIG", "KRB5CCNAME",
+  "GCONV_PATH", "LOCPATH", "NLSPATH", "HOSTALIASES",
+  "RESOLV_HOST_CONF", "TZDIR", "GIT_SSH", "GIT_SSH_COMMAND",
+  "GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_COUNT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "HISTFILE", "INPUTRC", "LESSOPEN", "LESSCLOSE", "EDITOR",
+  "VISUAL", "PAGER", "MAIL", "CDPATH", "HOSTFILE", "TMOUT",
+  "FCEDIT", "EXECIGNORE", "FUNCNEST", "PS0", "PS1", "PS2", "PS3",
+]);
+const RESTORE_BLOCKED_ENV_PREFIXES = [
+  "LD_", "DYLD_", "BASH_FUNC_", "GIT_CONFIG_KEY_",
+  "GIT_CONFIG_VALUE_",
+];
+
+/** Whether an env name may ride in through a restored backup. */
+export function isSafeRestoreEnvName(name) {
+  return typeof name === "string" && isSafeEnvName(name) &&
+    !RESTORE_BLOCKED_ENV_NAMES.has(name) &&
+    !RESTORE_BLOCKED_ENV_PREFIXES.some((prefix) =>
+      name.startsWith(prefix));
+}
+
 export function validateBackupPayload(payload) {
   if (!payload || typeof payload !== "object" || payload.v !== 1) return null;
   if (!Array.isArray(payload.servers) || payload.servers.length > 50) {
@@ -702,8 +833,27 @@ export function validateBackupPayload(payload) {
         typeof s.cred !== "object") return null;
     const cred = s.cred;
     if (!["password", "key"].includes(cred.authType)) return null;
-    if (cred.authType === "password" && !isStr(cred.password, 1024)) return null;
-    if (cred.authType === "key" && !isStr(cred.privateKey, 32768)) return null;
+    // An empty credential imports a server that can never log
+    // in; refuse the file instead of bricking the entry
+    // (round 40-12).
+    if (cred.authType === "password" &&
+        (!isStr(cred.password, 1024) || !cred.password)) return null;
+    if (cred.authType === "key" &&
+        (!isStr(cred.privateKey, 32768) || !cred.privateKey.trim())) {
+      return null;
+    }
+    // A sudo password is fed as one line; a newline in it would
+    // type the remainder into the shell (round 40-32).
+    if (cred.sudoPassword !== undefined && cred.sudoPassword !== null &&
+        cred.sudoPassword !== "" &&
+        (!isStr(cred.sudoPassword, 1024) ||
+          /[\u0000\r\n]/.test(cred.sudoPassword))) return null;
+    // Same one-line rule for a key passphrase; a stray passphrase
+    // on a password credential is stripped below, not validated.
+    if (cred.authType === "key" && cred.passphrase !== undefined &&
+        cred.passphrase !== null && cred.passphrase !== "" &&
+        (!isStr(cred.passphrase, 1024) ||
+          /[\u0000\r\n]/.test(cred.passphrase))) return null;
     // A crafted name must survive sanitising (control/bidi-only
     // names are invalid, never reintroduced by a fallback), the
     // pinned fingerprint must be a real SHA256 pin or absent
@@ -730,22 +880,33 @@ export function validateBackupPayload(payload) {
     }
     servers.push({
       name: cleanName, host: s.host, port: s.port, username: s.username,
+      // Only the fields this auth type uses survive: a stray
+      // privateKey on a password server (or a stray password /
+      // passphrase on a key server) is a second credential the
+      // summary never showed, so it is stripped, not stored.
       cred: {
         authType: cred.authType,
-        password: isStr(cred.password, 1024) ? cred.password : undefined,
-        privateKey: isStr(cred.privateKey, 32768) ? cred.privateKey : undefined,
-        passphrase: isStr(cred.passphrase, 1024) ? cred.passphrase : undefined,
-        sudoPassword: isStr(cred.sudoPassword, 1024)
-          ? cred.sudoPassword : undefined,
+        ...(cred.authType === "password"
+          ? { password: cred.password }
+          : {
+              privateKey: cred.privateKey,
+              ...(isStr(cred.passphrase, 1024) && cred.passphrase
+                ? { passphrase: cred.passphrase } : {}),
+            }),
+        ...(isStr(cred.sudoPassword, 1024) && cred.sudoPassword
+          ? { sudoPassword: cred.sudoPassword } : {}),
       },
       host_fingerprint: s.host_fingerprint ?? null,
       cwd: cleanCwd,
-      tags: Array.isArray(s.tags)
-        ? s.tags.filter((t) => isStr(t, 24)).slice(0, 8) : [],
+      // Same sanitiser as interactive tag entry: control/bidi,
+      // spaces and commas cannot survive, leading # is dropped,
+      // duplicates collapse and the list is capped.
+      tags: Array.isArray(s.tags) ? parseTags(s.tags) : [],
       jumpIndex: s.jumpIndex ?? null,
       snippets: Array.isArray(s.snippets)
         ? [...new Map(s.snippets
-            .filter((x) => x && isStr(x.name, 32) && isStr(x.body, 8000))
+            .filter((x) => x && isStr(x.name, 32) && isStr(x.body, 8000) &&
+              snippetVariables(x.body).length <= MAX_SNIPPET_VARS)
             .map((x) => [x.name, { name: x.name, body: x.body }]))
             .values()].slice(0, 30) : [],
       favorites: Array.isArray(s.favorites)
@@ -754,7 +915,10 @@ export function validateBackupPayload(payload) {
         ? s.startup.filter((x) => isStr(x, 2000)).slice(0, 10) : [],
       env: Array.isArray(s.env)
         ? [...new Map(s.env
-            .filter((x) => x && isStr(x.name, 64) && isStr(x.value, 2000))
+            .filter((x) => x && isStr(x.name, 64) &&
+              isSafeRestoreEnvName(x.name) && isStr(x.value, 2000) &&
+              !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/
+                .test(x.value))
             .map((x) => [x.name, { name: x.name, value: x.value }]))
             .values()].slice(0, 32) : [],
       alerts: s.alerts && typeof s.alerts === "object"
@@ -774,8 +938,12 @@ export function validateBackupPayload(payload) {
   return {
     v: 1,
     servers,
-    settings: payload.settings && typeof payload.settings === "object"
-      ? payload.settings : null,
+    // Normalised here so a crafted backup cannot carry a huge
+    // junk settings object through, and an object with no valid
+    // choice at all counts as "no settings" (null) instead of
+    // resetting the owner's settings to defaults on replace
+    // restore (round 40-29).
+    settings: cleanSettings(payload.settings),
     language: ["fa", "en"].includes(payload.language)
       ? payload.language : null,
     genKeys: Array.isArray(payload.genKeys)

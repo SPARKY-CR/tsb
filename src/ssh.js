@@ -40,7 +40,12 @@ export function classifyKey(text) {
 }
 
 function pemToDer(pem) {
-  const body = pem.replace(/-----[^-]+-----/g, "").replace(/\s+/g, "");
+  // Strip PEM header lines (Proc-Type/DEK-Info/Comment: a colon
+  // never appears in base64) as well as the BEGIN/END armour.
+  const body = pem.replace(/-----[^-]+-----/g, "")
+    .split(/\r?\n/)
+    .filter((line) => !/^[A-Za-z][A-Za-z0-9-]*:/.test(line.trim()))
+    .join("").replace(/\s+/g, "");
   const bin = atob(body);
   return Uint8Array.from(bin, (c) => c.charCodeAt(0));
 }
@@ -118,6 +123,16 @@ function sec1CurveOid(der) {
 export function normalizeKey(pem) {
   const { kind, format } = classifyKey(pem);
   if (kind !== "private") return null;
+  // A spliced key (BEGIN RSA ... END EC, or two BEGIN blocks)
+  // must not be re-wrapped as if it were one key (round 40-33).
+  const begins = [...String(pem).matchAll(
+    /-----BEGIN ((?:OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY)-----/g)];
+  const ends = [...String(pem).matchAll(
+    /-----END ((?:OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY)-----/g)];
+  if (begins.length !== 1 || ends.length !== 1 ||
+      begins[0][1] !== ends[0][1] || begins[0].index > ends[0].index) {
+    return null;
+  }
   try {
     return normalizeKeyInner(pem, format);
   } catch {
@@ -125,7 +140,203 @@ export function normalizeKey(pem) {
   }
 }
 
+// -------------------------------------------------- traditional PEM
+// Legacy OpenSSL PEM encryption (Proc-Type: 4,ENCRYPTED +
+// DEK-Info: AES-*-CBC,<iv>): edgeport explicitly does not
+// support it, and the ciphertext must never be re-wrapped as
+// if it were a plain PKCS#1/SEC1 key. normalizeKey preserves
+// the armoured text so the wizard stores it and asks for the
+// passphrase (keyNeedsPassphrase already detects the headers);
+// at connect time decryptTraditionalPem unwraps it locally
+// (EVP_BytesToKey/MD5 + AES-CBC, both verified against
+// openssl-generated fixtures) and hands over plain PKCS#8.
+// DES/3DES DEK ciphers have no WebCrypto primitive and fail
+// with a clear key error instead of a generic auth failure.
+const TRADITIONAL_CIPHERS = {
+  "AES-128-CBC": 16, "AES-192-CBC": 24, "AES-256-CBC": 32,
+};
+
+/** Parses a traditional encrypted PEM. Returns null when the
+ * text carries no PEM encryption headers, { invalid: true }
+ * when it carries them but is malformed/unsupported, else
+ * { label, cipher, keyBytes, iv, ciphertext }. */
+export function traditionalEncryptedPem(pem) {
+  const text = String(pem ?? "");
+  if (!/^(?:Proc-Type|DEK-Info):/im.test(text)) return null;
+  const match = text.match(
+    /-----BEGIN ((?:RSA |EC )?PRIVATE KEY)-----\r?\n([\s\S]*?)-----END \1-----/);
+  if (!match) return { invalid: true };
+  const headers = new Map();
+  const bodyLines = [];
+  let inHeaders = true;
+  for (const rawLine of match[2].split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (inHeaders && line === "") { inHeaders = false; continue; }
+    const header = inHeaders &&
+      line.match(/^([A-Za-z][A-Za-z0-9-]*):\s*(.+)$/);
+    if (header) {
+      const name = header[1].toLowerCase();
+      if (headers.has(name)) return { invalid: true };
+      headers.set(name, header[2].trim());
+      continue;
+    }
+    inHeaders = false;
+    if (line) bodyLines.push(line);
+  }
+  const proc = headers.get("proc-type");
+  if (proc !== undefined &&
+      proc.replace(/\s+/g, "").toUpperCase() !== "4,ENCRYPTED") {
+    return { invalid: true };
+  }
+  const dek = headers.get("dek-info")?.match(
+    /^([A-Za-z0-9-]+),([0-9A-Fa-f]+)$/);
+  if (!dek) return { invalid: true };
+  const cipher = dek[1].toUpperCase();
+  const keyBytes = TRADITIONAL_CIPHERS[cipher];
+  if (!keyBytes || dek[2].length !== 32) return { invalid: true };
+  const iv = Uint8Array.from(
+    dek[2].match(/../g).map((h) => parseInt(h, 16)));
+  const b64 = bodyLines.join("");
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return { invalid: true };
+  let ciphertext;
+  try {
+    const bin = atob(b64);
+    ciphertext = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  } catch { return { invalid: true }; }
+  if (!ciphertext.length || ciphertext.length % 16 !== 0) {
+    return { invalid: true };
+  }
+  return { label: match[1], cipher, keyBytes, iv, ciphertext };
+}
+
+const MD5_S = [
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+const MD5_K = Array.from({ length: 64 }, (_, i) =>
+  Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) | 0);
+
+/** MD5, only for EVP_BytesToKey below: WebCrypto has no MD5,
+ * and the traditional PEM KDF is defined in terms of it. The
+ * input is passphrase+salt (tens of bytes), never bulk data. */
+function md5(bytes) {
+  const padded = new Uint8Array(
+    Math.ceil((bytes.length + 9) / 64) * 64);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  new DataView(padded.buffer).setUint32(
+    padded.length - 8, (bytes.length * 8) >>> 0, true);
+  let a0 = 0x67452301 | 0, b0 = 0xefcdab89 | 0;
+  let c0 = 0x98badcfe | 0, d0 = 0x10325476 | 0;
+  const m = new Int32Array(16);
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      m[i] = padded[off + 4 * i] | (padded[off + 4 * i + 1] << 8) |
+        (padded[off + 4 * i + 2] << 16) | (padded[off + 4 * i + 3] << 24);
+    }
+    let a = a0, b = b0, c = c0, d = d0;
+    for (let i = 0; i < 64; i++) {
+      let f, g;
+      if (i < 16) { f = (b & c) | (~b & d); g = i; }
+      else if (i < 32) { f = (d & b) | (~d & c); g = (5 * i + 1) % 16; }
+      else if (i < 48) { f = b ^ c ^ d; g = (3 * i + 5) % 16; }
+      else { f = c ^ (b | ~d); g = (7 * i) % 16; }
+      const sum = (a + f + MD5_K[i] + m[g]) | 0;
+      a = d; d = c; c = b;
+      b = (b + ((sum << MD5_S[i]) | (sum >>> (32 - MD5_S[i])))) | 0;
+    }
+    a0 = (a0 + a) | 0; b0 = (b0 + b) | 0;
+    c0 = (c0 + c) | 0; d0 = (d0 + d) | 0;
+  }
+  const out = new Uint8Array(16);
+  [a0, b0, c0, d0].forEach((word, i) => {
+    out[4 * i] = word; out[4 * i + 1] = word >> 8;
+    out[4 * i + 2] = word >> 16; out[4 * i + 3] = word >> 24;
+  });
+  return out;
+}
+
+/** OpenSSL EVP_BytesToKey (MD5, 1 iteration, salt = first 8
+ * IV bytes) as used by traditional PEM encryption. */
+function evpBytesToKey(passwordBytes, salt, keyBytes) {
+  const parts = [];
+  let prev = new Uint8Array(0);
+  let total = 0;
+  while (total < keyBytes) {
+    prev = md5(concat([prev, passwordBytes, salt]));
+    parts.push(prev);
+    total += prev.length;
+  }
+  return concat(parts).slice(0, keyBytes);
+}
+
+/** Decrypts a traditional encrypted PEM to a plain PKCS#8 PEM,
+ * or returns null (not traditional, unsupported cipher, wrong
+ * passphrase, malformed plaintext). */
+export async function decryptTraditionalPem(pem, passphrase) {
+  const info = traditionalEncryptedPem(pem);
+  if (!info || info.invalid ||
+      typeof passphrase !== "string" || !passphrase) {
+    return null;
+  }
+  try {
+    const keyBytes = evpBytesToKey(
+      new TextEncoder().encode(passphrase),
+      info.iv.slice(0, 8), info.keyBytes);
+    const key = await crypto.subtle.importKey(
+      "raw", keyBytes, { name: "AES-CBC" }, false, ["decrypt"]);
+    const der = new Uint8Array(await crypto.subtle.decrypt(
+      { name: "AES-CBC", iv: info.iv }, key, info.ciphertext));
+    if (der[0] !== 0x30) return null;
+    if (info.label === "RSA PRIVATE KEY") {
+      const algId = tlv(0x30,
+        concat([RSA_OID, Uint8Array.from([0x05, 0x00])]));
+      return derToPem(wrapPkcs8(der, algId), "PRIVATE KEY");
+    }
+    if (info.label === "EC PRIVATE KEY") {
+      const curve = sec1CurveOid(der);
+      if (!curve) return null;
+      const algId = tlv(0x30, concat([EC_OID, curve]));
+      return derToPem(wrapPkcs8(der, algId), "PRIVATE KEY");
+    }
+    return derToPem(der, "PRIVATE KEY");
+  } catch {
+    return null; // wrong passphrase: padding check failed
+  }
+}
+
+/** The PEM actually handed to a connector: traditional
+ * encrypted keys are decrypted with the stored passphrase,
+ * PKCS#1/SEC1 keys are wrapped to PKCS#8, everything else
+ * (OpenSSH, PKCS#8, encrypted PKCS#8) passes through. */
+async function resolveKeyPem(cred) {
+  const pem = cred.privateKey;
+  if (traditionalEncryptedPem(pem)) {
+    const decrypted = cred.passphrase
+      ? await decryptTraditionalPem(pem, cred.passphrase) : null;
+    if (!decrypted) {
+      const err = new Error(
+        "traditional encrypted key could not be decrypted " +
+        "(wrong passphrase or unsupported DEK cipher)");
+      err.name = "AuthError";
+      err.kind = "key_encrypted";
+      throw err;
+    }
+    return decrypted;
+  }
+  return normalizeKey(pem) ?? pem;
+}
+
 function normalizeKeyInner(pem, format) {
+  const traditional = traditionalEncryptedPem(pem);
+  if (traditional) {
+    // Preserve the armour (headers included) for the passphrase
+    // step + connect-time decryption; malformed/unsupported
+    // traditional keys are unreadable, never re-wrapped.
+    return traditional.invalid ? null : String(pem).trim() + "\n";
+  }
   if (format === "pkcs1") {
     const der = pemToDer(pem);
     const algId = tlv(0x30, concat([RSA_OID, Uint8Array.from([0x05, 0x00])]));
@@ -141,10 +352,41 @@ function normalizeKeyInner(pem, format) {
   return pem;
 }
 
+/** Whether this private key is passphrase-encrypted, so the
+ * wizard asks for the passphrase instead of failing the test
+ * connect with a generic error. Covers PKCS#8-encrypted, legacy
+ * PEM headers (Proc-Type/DEK-Info) and every OpenSSH cipher
+ * name, not just aes128/256-ctr/gcm (round 40-33). */
+export function keyNeedsPassphrase(keyText) {
+  const text = String(keyText ?? "");
+  if (/BEGIN ENCRYPTED PRIVATE KEY/.test(text)) return true;
+  if (/Proc-Type:\s*4,ENCRYPTED/i.test(text) ||
+      /^DEK-Info:/im.test(text)) return true;
+  if (!/BEGIN OPENSSH PRIVATE KEY/.test(text)) return false;
+  try {
+    const raw = atob(text.replace(/-----[^-]+-----/g, "")
+      .replace(/\s+/g, ""));
+    return /(aes(128|192|256)-(cbc|ctr|gcm)|chacha20-poly1305|3des-cbc)/
+      .test(raw);
+  } catch { return false; }
+}
+
+/** A sudo password is fed as one stdin/PTY line: a newline in it
+ * would type the rest into the shell (possibly as root), so it
+ * is refused at entry, restore and feed time (round 40-32). */
+export function isUsableSudoPassword(value) {
+  return typeof value === "string" && value.length > 0 &&
+    value.length <= 1024 && !/[\u0000\r\n]/.test(value);
+}
+
 /** Wraps a script for sudo, discarding the first stdin line first:
  * if sudo did not need the password, that line is the password and
  * must never reach the owner's script; if sudo consumed it, the
  * read hits EOF and the script runs unchanged. */
+export function sudoExecCommand(script) {
+  return `sudo -S -p '' ${buildSudoCommand(script)}`;
+}
+
 export function buildSudoCommand(script) {
   const inner = `IFS= read -r _ssh_bot_discard || true; exec sh -c '${
     script.replaceAll("'", "'\\''")
@@ -152,7 +394,69 @@ export function buildSudoCommand(script) {
   return `sh -c '${inner.replaceAll("'", "'\\''")}'`;
 }
 
-function connectOptions(cred, { onKeyboardInteractive, expectedFingerprint, seen, connectTimeoutMs }) {
+/** Imports a plain PKCS#8 key with its REAL algorithm, read from
+ * the DER algorithm OID. edgeport tries Ed25519 first and the
+ * Workers WebCrypto importKey wrongly ACCEPTS an RSA PKCS#8 as
+ * Ed25519; exporting that key then dies with a bare
+ * "internal error; reference = ..." (owner's imported RSA
+ * servers, 2026-12-20; reproduced in a probe Worker). Handing
+ * edgeport a correctly imported extractable CryptoKey skips its
+ * trial imports entirely. Returns null for non-PKCS#8 keys
+ * (OpenSSH / encrypted), which keep the pem path. */
+export async function importPkcs8Key(pem) {
+  if (!/BEGIN PRIVATE KEY/.test(String(pem ?? ""))) return null;
+  let der;
+  try { der = pemToDer(pem); } catch { return null; }
+  // SEQUENCE { INTEGER, SEQUENCE { OID, ... }, OCTET STRING }
+  let i = 0;
+  const readLen = () => {
+    let len = der[i++];
+    if (len & 0x80) {
+      const n = len & 0x7f; len = 0;
+      for (let k = 0; k < n; k++) len = (len << 8) | der[i++];
+    }
+    return len;
+  };
+  const oidHex = (at, len) => [...der.subarray(at, at + len)]
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+  try {
+    if (der[i++] !== 0x30) return null;
+    readLen();
+    if (der[i++] !== 0x02) return null;
+    const versionLen = readLen();
+    i += versionLen;
+    if (der[i++] !== 0x30) return null;
+    readLen();
+    if (der[i++] !== 0x06) return null;
+    const oidLen = readLen();
+    if (oidLen < 1 || i + oidLen > der.length) return null;
+    const oid = oidHex(i, oidLen);
+    i += oidLen;
+    let params = {
+      "2a864886f70d010101": { name: "RSASSA-PKCS1-v1_5", hash: "SHA-512" },
+      "2b6570": { name: "Ed25519" },
+    }[oid];
+    if (oid === "2a8648ce3d0201") {
+      // id-ecPublicKey: the curve is the parameter OID that
+      // follows. Hardcoding P-256 here made every P-384/P-521
+      // key fall through to edgeport's trial imports and fail.
+      if (der[i++] !== 0x06) return null;
+      const curveLen = readLen();
+      if (curveLen < 1 || i + curveLen > der.length) return null;
+      const namedCurve = {
+        "2a8648ce3d030107": "P-256", // prime256v1
+        "2b81040022": "P-384", // secp384r1
+        "2b81040023": "P-521", // secp521r1
+      }[oidHex(i, curveLen)];
+      if (!namedCurve) return null;
+      params = { name: "ECDSA", namedCurve };
+    }
+    if (!params) return null;
+    return await crypto.subtle.importKey("pkcs8", der, params, true, ["sign"]);
+  } catch { return null; }
+}
+
+async function connectOptions(cred, { onKeyboardInteractive, expectedFingerprint, seen, connectTimeoutMs }) {
   const opts = {
     hostname: cred.host,
     port: cred.port,
@@ -172,7 +476,9 @@ function connectOptions(cred, { onKeyboardInteractive, expectedFingerprint, seen
   };
   if (cred.authType === "password") opts.password = cred.password;
   if (cred.authType === "key") {
-    opts.privateKey = { pem: cred.privateKey, passphrase: cred.passphrase || undefined };
+    const keyPem = await resolveKeyPem(cred);
+    opts.privateKey = await importPkcs8Key(keyPem)
+      ?? { pem: keyPem, passphrase: cred.passphrase || undefined };
   }
   if (onKeyboardInteractive) opts.onKeyboardInteractive = onKeyboardInteractive;
   return opts;
@@ -194,7 +500,7 @@ export async function connectAny(cred, {
 } = {}) {
   if (!cred.jump) {
     const seen = {};
-    const opts = connectOptions(cred, {
+    const opts = await connectOptions(cred, {
       onKeyboardInteractive, expectedFingerprint, seen, connectTimeoutMs,
     });
     if (keepalive) {
@@ -215,7 +521,7 @@ export async function connectAny(cred, {
   }
   const jump = cred.jump;
   const jumpSeen = {};
-  const jumpOpts = connectOptions(jump, {
+  const jumpOpts = await connectOptions(jump, {
     onKeyboardInteractive: onKeyboardInteractiveJump ?? onKeyboardInteractive,
     expectedFingerprint: jump.host_fingerprint ?? null,
     seen: jumpSeen, connectTimeoutMs,
@@ -245,7 +551,13 @@ export async function connectAny(cred, {
       err.hop = "jump";
       throw err;
     }
-    const session = await connectOverChannel(channel, cred, {
+    // The jump client only loads PKCS#8/OpenSSH keys, so the
+    // target key is resolved (traditional PEM decrypted,
+    // PKCS#1/SEC1 wrapped) before it enters the tunnel.
+    const targetCred = cred.authType === "key" && cred.privateKey
+      ? { ...cred, privateKey: await resolveKeyPem(cred) }
+      : cred;
+    const session = await connectOverChannel(channel, targetCred, {
       expectedFingerprint: expectedFingerprint ?? null,
       onKeyboardInteractive,
       timeoutMs: connectTimeoutMs ?? 20000,
@@ -275,6 +587,11 @@ export async function connectAny(cred, {
 // Worker memory before the command timeout. Downloads pass an
 // explicit larger maxStdout.
 export const MAX_EXEC_OUTPUT_BYTES = 2 * 1024 * 1024;
+
+// A server that completes auth but never answers a channel
+// open / shell / exec request must not hang the run (or hold
+// a live-session slot) forever.
+export const CHANNEL_OPEN_TIMEOUT_MS = 20000;
 
 /** Collects a stream up to cap bytes; over cap it cancels the
  * reader and throws err.kind === "output_too_large" instead of
@@ -310,7 +627,15 @@ export async function collectCapped(stream, cap, onOverflow = null, onChunk = nu
  * jump hop's exec caps inside jump-ssh.js. With sudo + binary
  * stdin, the password line rides first and buildSudoCommand's
  * discard-read keeps it out of the script's stdin either way. */
-async function runScript(conn, cred, script, { stdin = null, maxStdout, onProgress = null } = {}) {
+async function runScript(conn, cred, script, {
+  stdin = null, maxStdout, onProgress = null,
+  channelTimeoutMs = CHANNEL_OPEN_TIMEOUT_MS,
+} = {}) {
+  if (cred.sudoPassword && !isUsableSudoPassword(cred.sudoPassword)) {
+    const err = new Error("stored sudo password is not usable");
+    err.kind = "sudo_password_bad";
+    throw err;
+  }
   const cap = maxStdout ?? MAX_EXEC_OUTPUT_BYTES;
   if (conn.viaJump) {
     const input = cred.sudoPassword
@@ -321,13 +646,13 @@ async function runScript(conn, cred, script, { stdin = null, maxStdout, onProgre
                 ? new TextEncoder().encode(stdin) : stdin]))
       : stdin;
     return conn.session.exec(
-      cred.sudoPassword ? buildSudoCommand(script) : script,
+      cred.sudoPassword ? sudoExecCommand(script) : script,
       { stdin: input, maxStdout: cap });
   }
-  const command = cred.sudoPassword
-    ? `sudo -S -p '' ${buildSudoCommand(script)}`
-    : script;
-  const ch = await conn.session.execStream(command);
+  const command = cred.sudoPassword ? sudoExecCommand(script) : script;
+  const ch = await withTimeout(
+    conn.session.execStream(command), channelTimeoutMs,
+    "channel open timeout");
   const stdoutP = collectCapped(ch.stdout, cap,
     () => { ch.close().catch(() => {}); },
     onProgress ? (done) => onProgress(done, null) : null);
@@ -359,7 +684,9 @@ export async function testConnect(cred, {
     onKeyboardInteractive, onKeyboardInteractiveJump, expectedFingerprint,
   });
   try {
-    await conn.session.exec("true");
+    await withTimeout(
+      conn.session.exec("true"), CHANNEL_OPEN_TIMEOUT_MS,
+      "channel open timeout");
   } finally {
     await conn.close();
   }
@@ -409,7 +736,9 @@ export async function execCommand(
       "__code=$?; " + gitProbe +
         `printf '\\n${marker}%s\\t%s\\n' "$PWD" "\${__git:-}"; exit $__code`,
     ].filter(Boolean).join("\n");
-    const run = runScript(conn, cred, script);
+    const run = runScript(conn, cred, script, {
+      channelTimeoutMs: Math.min(CHANNEL_OPEN_TIMEOUT_MS, timeoutMs),
+    });
     let timer;
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error("command timeout")), timeoutMs);
@@ -457,7 +786,8 @@ export async function execCommand(
 export async function openLiveSession(
   cred,
   { onKeyboardInteractive, onKeyboardInteractiveJump,
-    expectedFingerprint, cwd = "" } = {},
+    expectedFingerprint, cwd = "",
+    shellTimeoutMs = CHANNEL_OPEN_TIMEOUT_MS } = {},
 ) {
   const conn = await connectAny(cred, {
     onKeyboardInteractive, onKeyboardInteractiveJump, expectedFingerprint,
@@ -465,9 +795,11 @@ export async function openLiveSession(
   });
   let channel;
   try {
-    channel = await conn.session.shell({
+    // Shell/pty channel open is deadline-bound: a server that
+    // auths but never answers must not hold the session slot.
+    channel = await withTimeout(conn.session.shell({
       pty: { term: "xterm-256color", cols: 100, rows: 30 },
-    });
+    }), shellTimeoutMs, "shell open timeout");
   } catch (err) {
     await conn.close();
     throw err;
@@ -481,7 +813,9 @@ export async function openLiveSession(
   };
   if (cwd) {
     try {
-      await channel.write(`cd -- '${cwd.replaceAll("'", "'\\''")}'\n`);
+      await withTimeout(
+        channel.write(`cd -- '${cwd.replaceAll("'", "'\\''")}'\n`),
+        shellTimeoutMs, "shell open timeout");
     } catch (err) {
       await close();
       throw err;
@@ -503,7 +837,10 @@ export async function openLiveSession(
 // (plus a same-directory temp file for sudo uploads, removed
 // after the copy).
 
-function withTimeout(promise, ms, label) {
+/** Races a promise against a deadline; the loser keeps
+ * running in the background, so callers close the connection
+ * on timeout to actually stop it. Exported for tests. */
+export function withTimeout(promise, ms, label) {
   let timer;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
@@ -568,6 +905,18 @@ export async function statPath(cred, path, {
   }
 }
 
+/** Whether SFTP attrs describe a regular file. Servers that
+ * omit the file-type bits (permissions absent or mode-only) are
+ * "unknown" and allowed — the caller's statPath already checked
+ * the type; a known non-regular type (fifo, device, socket,
+ * directory) is refused so a file swapped for a fifo/device
+ * between stat and transfer cannot block or stream unbounded
+ * (round 40-13). Exported for regression tests. */
+export function sftpAttrsAreRegular(attrs) {
+  const type = (attrs?.permissions ?? 0) & 0o170000;
+  return type === 0 || type === 0o100000;
+}
+
 /** Downloads a file's bytes, refusing anything over maxBytes
  * (checked while streaming, so an oversized file cannot exhaust
  * Worker memory). Throws err.kind === "too_big" when over cap. */
@@ -581,9 +930,16 @@ export async function downloadBytes(cred, path, {
   try {
     return await withTimeout((async () => {
       if (!conn.viaJump && !cred.sudoPassword) {
-        const sftp = await sftpConnect({ session: conn.session });
+        const sftp = await withTimeout(
+          sftpConnect({ session: conn.session }),
+          CHANNEL_OPEN_TIMEOUT_MS, "channel open timeout");
         try {
           const attrs = await sftp.stat(path);
+          if (!sftpAttrsAreRegular(attrs)) {
+            const err = new Error("not a regular file");
+            err.kind = "not_file";
+            throw err;
+          }
           if (attrs.isDirectory) {
             const err = new Error("is a directory");
             err.kind = "is_dir";
@@ -645,6 +1001,22 @@ export async function downloadBytes(cred, path, {
   }
 }
 
+/** Creates the sudo-upload staging file private from the
+ * first byte: umask 077 + noclobber (a pre-planted file or
+ * symlink at the random name fails the create instead of
+ * being followed), then an explicit chmod 600 in case the
+ * shell's umask handling differs. Writing the bytes then
+ * truncates this 0600 file, preserving its mode. Exported
+ * for regression tests against a real /bin/sh. */
+export function uploadTempCreateScript(tmp) {
+  const q = shellQuote(tmp);
+  return `(umask 077; set -C; : > ${q}) && chmod 600 -- ${q}`;
+}
+
+export function uploadTempCleanupScript(tmp) {
+  return `rm -f -- ${shellQuote(tmp)}`;
+}
+
 /** Uploads bytes to a path (creating/truncating it; the caller
  * confirmed any overwrite). Parent directory must already exist. */
 export async function uploadBytes(cred, path, bytes, {
@@ -655,31 +1027,69 @@ export async function uploadBytes(cred, path, bytes, {
     onKeyboardInteractive, onKeyboardInteractiveJump, expectedFingerprint,
   });
   try {
-    await withTimeout((async () => {
-      if (cred.sudoPassword) {
-        // Binary stdin cannot ride the sudo password line safely,
-        // so stage in a private temp file as the login user, then
-        // copy over the target under sudo and remove the temp.
-        const tmp = `/tmp/.ssh-bot-upload-${[...crypto.getRandomValues(
-          new Uint8Array(8))].map((b) =>
-          b.toString(16).padStart(2, "0")).join("")}`;
-        try {
-          await writeRaw(conn, { ...cred, sudoPassword: null }, tmp, bytes, onProgress);
-          const result = await runScript(conn, cred,
-            `cp -- ${shellQuote(tmp)} ${shellQuote(path)}`);
-          if (result.code !== 0) {
-            const err = new Error("upload copy failed");
-            err.kind = "write_failed";
-            throw err;
-          }
-        } finally {
-          await runScript(conn, { ...cred, sudoPassword: null },
-            `rm -f -- ${shellQuote(tmp)}`).catch(() => {});
-        }
-        return;
+    if (!cred.sudoPassword) {
+      await withTimeout(
+        writeRaw(conn, cred, path, bytes, onProgress),
+        timeoutMs, "upload timeout");
+      return;
+    }
+    // Binary stdin cannot ride the sudo password line safely,
+    // so stage in a private temp file as the login user, then
+    // copy over the target under sudo and remove the temp.
+    // Each stage is deadline-bound individually (not one race
+    // that abandons the inner work), so the temp cleanup in
+    // the finally always runs on a still-open connection,
+    // including after a stage timeout.
+    const tmp = `/tmp/.ssh-bot-upload-${[...crypto.getRandomValues(
+      new Uint8Array(16))].map((b) =>
+      b.toString(16).padStart(2, "0")).join("")}`;
+    const deadline = Date.now() + timeoutMs;
+    const remaining = () => Math.max(1, deadline - Date.now());
+    const plain = { ...cred, sudoPassword: null };
+    let failure = null;
+    try {
+      const created = await withTimeout(
+        runScript(conn, plain, uploadTempCreateScript(tmp)),
+        remaining(), "upload timeout");
+      if (created.code !== 0) {
+        const err = new Error("upload temp create failed");
+        err.kind = "write_failed";
+        throw err;
       }
-      await writeRaw(conn, cred, path, bytes, onProgress);
-    })(), timeoutMs, "upload timeout");
+      await withTimeout(
+        writeRaw(conn, plain, tmp, bytes, onProgress),
+        remaining(), "upload timeout");
+      const result = await withTimeout(
+        runScript(conn, cred,
+          `cp -- ${shellQuote(tmp)} ${shellQuote(path)}`),
+        remaining(), "upload timeout");
+      if (result.code !== 0) {
+        const err = new Error("upload copy failed");
+        err.kind = "write_failed";
+        throw err;
+      }
+    } catch (err) {
+      failure = err;
+    }
+    // Cleanup is awaited and retried once, bounded so a wedged
+    // connection cannot hang the upload forever. A temp that
+    // survives both attempts is reported, not silently left
+    // holding the uploaded bytes in /tmp.
+    let cleaned = false;
+    for (let attempt = 0; attempt < 2 && !cleaned; attempt++) {
+      try {
+        const removed = await withTimeout(
+          runScript(conn, plain, uploadTempCleanupScript(tmp)),
+          10000, "upload cleanup timeout");
+        cleaned = removed.code === 0;
+      } catch { cleaned = false; }
+    }
+    if (!cleaned && !failure) {
+      const err = new Error("upload temp cleanup failed");
+      err.kind = "write_failed";
+      failure = err;
+    }
+    if (failure) throw failure;
   } finally {
     await conn.close();
   }
@@ -687,8 +1097,19 @@ export async function uploadBytes(cred, path, bytes, {
 
 async function writeRaw(conn, cred, path, bytes, onProgress = null) {
   if (!conn.viaJump) {
-    const sftp = await sftpConnect({ session: conn.session });
+    const sftp = await withTimeout(
+      sftpConnect({ session: conn.session }),
+      CHANNEL_OPEN_TIMEOUT_MS, "channel open timeout");
     try {
+      // Existing non-regular target (fifo/device/dir): writing
+      // would block or fail obscurely. Missing target is the
+      // normal create case and proceeds (round 40-14).
+      const existing = await sftp.stat(path).catch(() => null);
+      if (existing && !sftpAttrsAreRegular(existing)) {
+        const err = new Error("not a regular file");
+        err.kind = "write_failed";
+        throw err;
+      }
       const writer = sftp.createWriteStream(path).getWriter();
       const CHUNK = 256 * 1024;
       for (let off = 0; off < bytes.length; off += CHUNK) {

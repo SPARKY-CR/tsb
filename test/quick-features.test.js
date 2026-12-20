@@ -139,8 +139,8 @@ test("snippets: add flow, list, variables prompted, quoted run, delete", async (
   assert.match(tg.allText(), /مقدار متغیر name/);
   const answer = msg("fake-name");
   await bot.handleUpdate(answer);
-  assert.ok(!tg.deleted.includes(answer.message.message_id),
-    "variable answer message stays");
+  assert.ok(tg.deleted.includes(answer.message.message_id),
+    "variable answer message deleted (may hold a secret)");
   assert.match(tg.allText(), /مقدار متغیر dir/);
   await bot.handleUpdate(msg("/tmp; rm -rf /"));
   assert.equal(ssh.execCalls.length, execBefore + 1);
@@ -291,7 +291,7 @@ test("tags: add-server #tags, /tag set/clear, /servers search + groups", async (
   await bot.handleUpdate(msg("/servers prod"));
   let text = tg.lastSent().html;
   assert.match(text, /خانه/);
-  assert.ok(!text.includes("دوم"), "filter excludes non-matching");
+  assert.ok(!text.includes("<b>[ok] دوم</b>"), "filter excludes non-matching profile");
   await bot.handleUpdate(msg("/servers nope-fake"));
   assert.match(tg.lastSent().html, /سروری با این جست‌وجو پیدا نشد/);
   await bot.handleUpdate(msg("/servers"));
@@ -299,7 +299,9 @@ test("tags: add-server #tags, /tag set/clear, /servers search + groups", async (
   assert.match(text, /گروه prod/);
   assert.match(text, /بدون برچسب/);
 
-  // Selected server is the second one now.
+  // /servers stepped outside; explicitly connect the second.
+  const second = (await store.listServers())[1];
+  await bot.handleUpdate(cb(`v1:conn:${second.id}`));
   await bot.handleUpdate(msg("/tag staging, test"));
   assert.match(tg.allText(), /برچسب‌های سرور دوم ثبت شد/);
   await bot.handleUpdate(msg("/tag"));

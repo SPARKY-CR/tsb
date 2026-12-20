@@ -193,8 +193,19 @@ function lockedPage(status = 200, lang = "en") {
 </div>`, status, lang);
 }
 
-export async function handleSetupGet(env, store, lang = "en") {
+export async function handleSetupGet(env, store, lang = "en", request = null) {
   if (!configOk(env)) return new Response("misconfigured", { status: 503 });
+  // Never serve the form over plain HTTP: the relative form
+  // action would post the setup code and bot token in clear
+  // (the POST check alone only rejects after they were sent).
+  if (request) {
+    const url = new URL(request.url);
+    if (url.protocol !== "https:" && url.hostname !== "localhost") {
+      return page(
+        `<div class="bubble error">${escapeHtml(t(lang, "setup_https_only"))}</div>`,
+        400, lang);
+    }
+  }
   return (await isSetupAvailable(env, store))
     ? formPage(null, 200, lang)
     : lockedPage(200, lang);
@@ -205,10 +216,24 @@ export async function handleSetupGet(env, store, lang = "en") {
 async function ipKey(request, env) {
   let ip = request.headers.get("cf-connecting-ip") || "unknown";
   if (ip.includes(":")) {
-    const [head] = ip.split("::");
-    const groups = head.split(":").filter(Boolean);
-    while (groups.length < 4) groups.push("0");
-    ip = groups.slice(0, 4).join(":") + "::/64";
+    // Canonical /64: expand :: and strip leading zeros so the
+    // compressed and expanded spellings of one address share a
+    // rate bucket (round 40-2). IPv4-mapped forms bucket by the
+    // embedded IPv4 address.
+    const mapped = ip.toLowerCase().match(
+      /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+    if (mapped) {
+      ip = mapped[1];
+    } else {
+      const [head, tail] = ip.toLowerCase().split("::");
+      const headGroups = head ? head.split(":").filter(Boolean) : [];
+      const tailGroups = tail ? tail.split(":").filter(Boolean) : [];
+      const groups = [...headGroups];
+      while (groups.length + tailGroups.length < 8) groups.push("0");
+      groups.push(...tailGroups);
+      ip = groups.slice(0, 4)
+        .map((g) => parseInt(g, 16).toString(16)).join(":") + "::/64";
+    }
   }
   const digest = await crypto.subtle.digest(
     "SHA-256", new TextEncoder().encode(`${env.WEBHOOK_SECRET}:${ip}`),
@@ -330,7 +355,9 @@ export async function handleSetupPost(request, { env, store, fetchImpl, now = Da
   }
   const url = new URL(request.url);
   if (url.protocol !== "https:" && url.hostname !== "localhost") {
-    return formPage(t(lang, "setup_https_only"), 400, lang);
+    return page(
+        `<div class="bubble error">${escapeHtml(t(lang, "setup_https_only"))}</div>`,
+        400, lang);
   }
 
   const { code, token } = parsed;

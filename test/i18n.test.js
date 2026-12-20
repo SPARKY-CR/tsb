@@ -62,7 +62,7 @@ test("language switch: buttons, /language fa|en, /lang, persistence", async () =
     store, tg: tg2, ssh: new FakeSsh(), setupCode: SETUP, credKey: CRED_KEY, sessionReadyMs: 15,
   });
   await bot2.handleUpdate(msg("/menu"));
-  assert.match(tg2.allText(), /<b>Servers<\/b>/);
+  assert.match(tg2.allText(), /<h2>⌂ Home<\/h2>/);
   assert.ok(!FA_RE.test(tg2.allText()), "menu fully English after restart");
   assert.equal(tg2.lastSent().rtl, false, "English messages are LTR");
   // Direct argument forms.
@@ -95,10 +95,9 @@ test("English mode: every major screen, no Persian leakage", async () => {
   await bot.handleUpdate(cb("v1:addok"));
   assert.match(tg.allText(), /was added and its connection works/);
   const dash = tg.edited[tg.edited.length - 1];
-  assert.equal(dash.keyboard, null, "dashboard button-free in English too");
-  assert.match(dash.html, /<code>~<\/code>/);
-  assert.ok(!dash.html.includes("Send a command here"),
-    "no repeated hint on the English dashboard");
+  assert.equal(dash.keyboard, null, "add success button-free");
+  assert.ok(!dash.html.includes("<table>"),
+    "add success carries no info/dashboard card");
   // Menu, help, quick actions, typed command, pins, files, errors.
   await bot.handleUpdate(msg("/menu"));
   await bot.handleUpdate(msg("/help"));
@@ -122,7 +121,7 @@ test("English mode: every major screen, no Persian leakage", async () => {
   await bot.handleUpdate(msg("/cancel"));
   await bot.handleUpdate(msg("/deleteserver"));
   assert.match(tg.allText(), /Delete server home/);
-  await bot.handleUpdate(cb("v1:srv:" + (await store.listServers())[0].id));
+  await bot.handleUpdate(cb("v1:conn:" + (await store.listServers())[0].id));
   const everything = tg.allText() +
     [...tg.sent, ...tg.edited]
       .flatMap((m) => (m.keyboard ?? []).flat().map((b) => b.text)).join(" ");
@@ -145,10 +144,11 @@ test("Persian mode: screens stay Persian, dashboard/menu buttons minimal", async
   const dash = tg.edited[tg.edited.length - 1];
   assert.equal(dash.keyboard, null);
   assert.equal(dash.rtl, true);
-  assert.match(dash.html, /<code>~<\/code>/);
+  assert.ok(!dash.html.includes("<table>"),
+    "add success carries no info/dashboard card");
   await bot.handleUpdate(msg("/servers"));
   const menu = tg.lastSent();
-  assert.equal((menu.keyboard ?? []).flat().length, 1, "only server pick");
+  assert.equal((menu.keyboard ?? []).flat().length, 5, "server button + home actions");
   await bot.handleUpdate(msg("/help"));
   assert.match(tg.allText(), /راهنمای ربات/);
   assert.ok(!tg.allText().includes("Bot help"));
@@ -179,12 +179,15 @@ test("/deleteserver: confirm wipes, cancel keeps, no-server asks", async () => {
   assert.equal((await store.listFavorites(server.id)).length, 1);
   // Cancel path keeps everything.
   await bot.handleUpdate(msg("/deleteserver"));
-  await bot.handleUpdate(cb(`v1:srv:${server.id}`));
+  await bot.handleUpdate(cb(`v1:prof:${server.id}`));
   assert.ok(await store.getServer(server.id), "cancel keeps server");
+  assert.equal((await store.getState())?.step, "home", "cancel enters nothing");
   // Stale confirm without a fresh /deleteserver does nothing.
   await bot.handleUpdate(cb(`v1:delok:${server.id}`));
   assert.ok(await store.getServer(server.id), "stale delok inert");
-  // Confirm wipes server, credentials and pins.
+  // Confirm wipes server, credentials and pins. Cancel left us
+  // outside, so explicitly connect again first.
+  await bot.handleUpdate(cb(`v1:conn:${server.id}`));
   await bot.handleUpdate(msg("/deleteserver"));
   await bot.handleUpdate(cb(`v1:delok:${server.id}`));
   assert.equal(await store.getServer(server.id), null);

@@ -61,7 +61,7 @@ test("clean chat: command messages stay, only secrets deleted, strangers untouch
 test("clean chat: superseded cards deleted, outputs and files stay", async () => {
   const { store, tg, ssh, bot } = setup();
   await addServer(bot);
-  await bot.handleUpdate(msg("/servers"));
+  await bot.handleUpdate(msg("/menu"));
   const menuCard = tg.lastSent().messageId;
   await bot.handleUpdate(msg("/help"));
   const helpCard = tg.lastSent().messageId;
@@ -74,10 +74,14 @@ test("clean chat: superseded cards deleted, outputs and files stay", async () =>
   const output = tg.sent[tg.sent.length - 1];
   assert.ok(tg.deleted.includes(langCard), "card superseded by output");
   assert.ok(!tg.deleted.includes(output.messageId), "output kept");
-  // Long output arrives as a file and stays.
+  // Long output arrives as a file with the simple caption.
   ssh.execResult = { stdout: "x".repeat(4000), stderr: "", code: 0, cwd: "" };
   await bot.handleUpdate(msg("/oneshot seq 1 2000"));
-  assert.equal(tg.documents.length, 1, "long output as file");
+  assert.equal(tg.documents.length, 1, "long output is a file");
+  assert.match(tg.documents[0].filename, /\.txt$/);
+  assert.ok(!tg.documents[0].caption.includes("<blockquote>"),
+    "simple caption, no fancy frame");
+  assert.ok(!tg.allText().includes("خروجی نداشت"), "no extra card");
   ssh.execResult = { stdout: "hello\n", stderr: "", code: 0, cwd: "" };
   // Confirmation card does not linger after typing cancels it.
   await bot.handleUpdate(msg("rm -rf /tmp/x"));
@@ -118,29 +122,33 @@ const CANNED = [
   "disk_pct=25%",
 ].join("\n") + "\n";
 
-test("summary: tap gathers one SSH call, rich table, cached 60s, /info and /menu", async () => {
+test("summary: explicit /info gathers one SSH call, cached 60s; /menu is home", async () => {
   const { store, tg, ssh, bot } = setup();
   await addServer(bot);
   const id = (await store.listServers())[0].id;
   ssh.execResult = { stdout: CANNED, stderr: "", code: 0, cwd: "/root" };
   const before = ssh.execCalls.length;
-  await bot.handleUpdate(cb(`v1:srv:${id}`));
+  await bot.handleUpdate(cb(`v1:conn:${id}`));
+  assert.equal(ssh.execCalls.length, before, "connect: no info card/gather");
+  await bot.handleUpdate(msg("/info"));
   assert.equal(ssh.execCalls.length, before + 1, "one SSH call");
   assert.equal(ssh.execCalls[before].command, SUMMARY_SCRIPT);
   const card = tg.lastCard();
   assert.equal(card.keyboard, null, "summary button-free");
   for (const needle of [
-    "🟢", "آخرین بررسی", "Ubuntu 24.04.1 LTS", "web-1", "6.8.0-51-generic",
+    "[ok]", "آخرین بررسی", "Ubuntu 24.04.1 LTS", "web-1", "6.8.0-51-generic",
     "1 روز و 1 ساعت", "0.12 0.34 0.56", "4 هسته", "3.0 GiB از 4.0 GiB",
     "25.0 GiB از 100.0 GiB (25%)", "203.0.113.10",
     "deploy",
   ]) {
     assert.ok(card.html.includes(needle), `summary has ${needle}`);
   }
-  // Cached: /info and /menu within a minute do not re-gather.
+  // Cached: /info within a minute does not re-gather; /menu is
+  // the home list and never gathers or shows the summary.
   await bot.handleUpdate(msg("/info"));
   await bot.handleUpdate(msg("/menu"));
   assert.equal(ssh.execCalls.length, before + 1, "cache hit");
+  assert.match(tg.lastSent().html, /<h2>⌂ خانه<\/h2>/, "menu is home");
   assert.match(tg.allText(), /Ubuntu 24\.04/);
   // Expired cache gathers again.
   const rec = JSON.parse(await store.kvGet(`summary:${id}`));
@@ -157,9 +165,10 @@ test("summary: failure fallback basic card, partial fields, English labels", asy
   const err = new Error("refused");
   err.name = "ConnectionError";
   ssh.execError = err;
-  await bot.handleUpdate(cb(`v1:srv:${id}`));
+  await bot.handleUpdate(cb(`v1:conn:${id}`));
+  await bot.handleUpdate(msg("/info"));
   const card = tg.lastCard();
-  assert.match(card.html, /🔴/);
+  assert.match(card.html, /\[!\]/);
   assert.match(card.html, /خلاصهٔ اطلاعات سرور گرفته نشد/);
   assert.match(card.html, /203\.0\.113\.10/);
   assert.equal(card.keyboard, null);

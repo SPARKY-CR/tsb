@@ -116,7 +116,12 @@ test("session: /ctrlc bypasses a long-running queued command", async () => {
   let release;
   ssh.execHandler = () => new Promise((resolve) => { release = resolve; });
   const statusPromise = bot.handleUpdate(msg("/status"));
-  await sleep(30);
+  // Wait for the queued command to actually reach SSH instead
+  // of a fixed sleep: under a parallel test run 30 ms is not
+  // always enough for the queue to drain to this update.
+  for (let i = 0; i < 200 && ssh.execCalls.length === 0; i++) {
+    await sleep(10);
+  }
   assert.equal(ssh.execCalls.length, 1, "status command is running");
   // This must not queue behind /status.
   await bot.handleUpdate(msg("/ctrlc"));
@@ -151,7 +156,7 @@ test("session: ANSI split chunks, backspace, coalescing, long output file", asyn
   assert.equal(stripper.push("a\x1b[3"), "a");
   assert.equal(stripper.push("1mred\x1b[0m"), "red");
   assert.equal(stripper.push("\x1b]8;;https://example.invalid\x07link"), "link");
-  assert.equal(stripAnsi("\x1b[1mbold\x1b[0m\r\nnext\rprog"), "bold\nnext\nprog");
+  assert.equal(stripAnsi("\x1b[1mbold\x1b[0m\r\nnext\rprog"), "bold\nprog");
 
   const { tg, ssh, bot } = await claimedWithServer();
   await bot.handleUpdate(msg("/session"));
@@ -167,10 +172,9 @@ test("session: ANSI split chunks, backspace, coalescing, long output file", asyn
 
   channel.emit("x".repeat(4000));
   await sleep(40);
-  assert.equal(tg.documents.length, 1, "long session output as file");
-  assert.match(tg.documents[0].filename, /^session\d+-.*\.txt$/);
-  assert.ok(!tg.allText().includes("به‌صورت فایل فرستاده شد"),
-    "long session output is the file only, no explanation card");
+  assert.equal(tg.documents.length, 1, "long session output file");
+  assert.match(tg.documents[0].filename, /\.txt$/);
+  assert.ok(!tg.allText().includes("خروجی نداشت"), "no extra card");
   await bot.handleUpdate(msg("/endsession"));
 });
 
@@ -216,17 +220,17 @@ test("session: switching server keeps sessions; deleting closes its own", async 
   const { store, tg, ssh, bot } = await claimedWithServer();
   await addServer(bot, { name: "دوم", host: "203.0.113.11" });
   const [first, second] = await store.listServers();
-  await bot.handleUpdate(cb(`v1:srv:${first.id}`));
+  await bot.handleUpdate(cb(`v1:conn:${first.id}`));
   await bot.handleUpdate(msg("/session"));
   const firstChannel = ssh.channel;
-  await bot.handleUpdate(cb(`v1:srv:${second.id}`));
+  await bot.handleUpdate(cb(`v1:conn:${second.id}`));
   assert.equal(firstChannel.closed, false, "switch keeps session open");
 
   await bot.handleUpdate(msg("/newsession"));
   const secondChannel = ssh.channel;
   assert.notEqual(secondChannel, firstChannel);
   await bot.handleUpdate(msg("/deleteserver"));
-  await bot.handleUpdate(cb(`v1:srv:${second.id}`));
+  await bot.handleUpdate(cb(`v1:conn:${second.id}`));
   assert.equal(secondChannel.closed, false, "delete cancel keeps session");
   await bot.handleUpdate(msg("/deleteserver"));
   await bot.handleUpdate(cb(`v1:delok:${second.id}`));
@@ -356,5 +360,57 @@ test("attack: sudo banner does not trigger password; wrong password cancels", as
   assert.equal(
     userWrites(channel).filter((w) => w === "fake-sudo-password\n").length, 1);
   assert.match(tg.allText(), /قبول نشد/);
+  await bot.handleUpdate(msg("/endsession"));
+});
+
+test("apt progress: CR redraws collapse, live card, final tail + exit", async () => {
+  const { appendTerminalText, collapseProgressLines, latestProgress } =
+    await import("../src/session.js");
+  let buf = "";
+  for (const pct of [0, 4, 52, 88, 99]) {
+    buf = appendTerminalText(buf,
+      `Reading package lists... ${pct}%\r`);
+  }
+  buf = appendTerminalText(buf,
+    "Reading package lists... Done\nBuilding dependency tree... 0%\n" +
+    "Building dependency tree... 50%\nBuilding dependency tree... Done\n");
+  assert.equal(collapseProgressLines(buf),
+    "Reading package lists... Done\nBuilding dependency tree... Done\n");
+  assert.equal(collapseProgressLines(
+    "Reading package lists... 0%\nReading package lists... 99%\n" +
+    "same\nsame\n"),
+    "Reading package lists... 99%\nsame\nsame\n");
+  assert.deepEqual(latestProgress("Hit:1 x\nReading package lists... 42%"),
+    { percent: 42, line: "Reading package lists... 42%" });
+
+  const { tg, ssh, bot } = await claimedWithServer();
+  await bot.handleUpdate(msg("/session"));
+  const ch = ssh.channel;
+  const token = ch.writes
+    .find((w) => w.trimStart().startsWith("PROMPT_COMMAND="))
+    .match(/__SSH_BOT_([0-9a-f]+)__/)[1];
+  ch.emit(`__SSH_BOT_${token}__:0:/root\nroot@h:/root# `);
+  await sleep(30);
+  await bot.handleUpdate(msg("apt update"));
+  let apt = "apt update\r\nHit:1 http://example.invalid/ubuntu noble InRelease\r\n";
+  for (let pct = 0; pct <= 99; pct += 3) {
+    apt += `Reading package lists... ${pct}%\r`;
+  }
+  ch.emit(apt);
+  await sleep(60);
+  const live = lastHtml(tg);
+  assert.match(live, /\[#+\-*\] 99%/, "live card shows progress bar");
+  assert.ok(!live.includes("Reading package lists... 0%"),
+    "early percentages collapsed away");
+  assert.equal(tg.documents.length, 0, "no mid-run file");
+  ch.emit("Reading package lists... Done\r\n" +
+    "All packages are up to date.\r\n" +
+    `__SSH_BOT_${token}__:0:0:root:/root\nroot@h:/root# `);
+  await sleep(60);
+  const final = lastHtml(tg);
+  assert.match(final, /Reading package lists\.\.\. Done/);
+  assert.match(final, /All packages are up to date\./,
+    "final tail shown in same card");
+  assert.ok(!final.includes("99%"), "progress bar gone in final card");
   await bot.handleUpdate(msg("/endsession"));
 });

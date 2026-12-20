@@ -507,7 +507,7 @@ test("R19: gitignore, placeholders, README caps vs code", () => {
   assert.match(readme, /256 KB/);
   assert.match(readme, /20\s+simultaneous sessions/);
   assert.match(readme, /at most 4 connections/);
-  assert.equal(BOT_COMMAND_NAMES.length, 55);
+  assert.equal(BOT_COMMAND_NAMES.length, 56);
   assert.ok(!readme.includes("listening ports"),
     "security view description matches the script");
   const security = readFileSync(join(ROOT, "SECURITY.md"), "utf8");

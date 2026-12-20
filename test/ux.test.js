@@ -71,7 +71,8 @@ test("dashboard: clean info card, NO buttons; menu only server pick", async () =
   const id = await serverId(store);
   ssh.execResult = { stdout: "ok\n", stderr: "", code: 0, cwd: "/srv/app" };
   await bot.handleUpdate(msg("cd /srv/app"));
-  await bot.handleUpdate(cb(`v1:srv:${id}`));
+  await bot.handleUpdate(cb(`v1:conn:${id}`));
+  await bot.handleUpdate(msg("/info"));
   const dash = tg.lastCard();
   assert.match(dash.html, /<table>/);
   assert.match(dash.html, /<code>203\.0\.113\.10<\/code>/);
@@ -89,14 +90,16 @@ test("dashboard: clean info card, NO buttons; menu only server pick", async () =
   await bot.handleUpdate(msg("/servers"));
   const menu = tg.lastSent();
   const menuButtons = (menu.keyboard ?? []).flat();
-  assert.equal(menuButtons.length, 1);
-  assert.equal(menuButtons[0].callback_data, `v1:srv:${id}`);
-  assert.match(menu.html, /^<b>سرورها<\/b>/);
-  assert.match(menu.html, /<b>🟢 [^<]+<\/b>\n<table>/);
-  assert.match(menu.html, /<code>203\.0\.113\.10<\/code>/);
-  assert.match(menu.html, /آخرین بررسی/);
+  assert.equal(menuButtons.length, 5, "one server button + home actions");
+  assert.ok(menuButtons.some((b) => b.callback_data === `v1:prof:${id}`));
+  assert.match(menu.html, /^<h2>⌂ خانه<\/h2>/);
+  assert.ok(!menu.html.includes("<details>"), "no collapsible clutter");
+  assert.ok(!/\/[csfngd]_[a-z0-9]{6,}/.test(menu.html),
+    "no command links");
   assert.ok(!menu.html.includes("فهرست سرورها و وضعیتشان"),
     "no paragraph-style server list");
+  // /servers steps outside; explicit Connect re-enters.
+  await bot.handleUpdate(cb(`v1:conn:${id}`));
   // Quick actions live only in fixed commands now.
   const expected = {
     "/status": /uptime/, "/memory": /\/proc\/meminfo/, "/disk": /df -Pk/,
@@ -125,8 +128,9 @@ test("server list status dots, probe cache and refresh", async () => {
   const [srv] = await store.listServers();
   await store.setServerStatus(srv.id, true, 0); // stale: force a probe
   await bot.handleUpdate(msg("/servers"));
-  assert.match(tg.allText(), /🟢/);
-  assert.match(tg.allText(), /آخرین بررسی/);
+  assert.match(tg.allText(), /\[ok\]/);
+  assert.ok(!tg.allText().includes("آخرین بررسی"),
+    "add success carries no info/dashboard card");
   const afterFirst = probes;
   assert.ok(afterFirst >= 1);
   await bot.handleUpdate(msg("/servers"));
@@ -155,8 +159,14 @@ test("favorites: pin last, add manually, run, unpin, duplicate refused", async (
   const [fav] = await store.listFavorites(id);
   await bot.handleUpdate(cb(`v1:fav:${fav.id}`));
   assert.equal(ssh.execCalls[ssh.execCalls.length - 1].command, "echo pinned");
-  // Unpin.
+  // Unpin: first tap asks, confirm deletes.
   await bot.handleUpdate(cb(`v1:favdel:${fav.id}`));
+  assert.equal((await store.listFavorites(id)).length, 2, "first tap only asks");
+  const confirmData = [...tg.edited, ...tg.sent].reverse()
+    .flatMap((m) => (m.keyboard ?? []).flat())
+    .find((b) => b.callback_data?.startsWith("v1:confirmok:"))?.callback_data;
+  assert.ok(confirmData, "confirm button present");
+  await bot.handleUpdate(cb(confirmData));
   assert.equal((await store.listFavorites(id)).length, 1);
   // Favorite commands are encrypted at rest.
   const [left] = await store.listFavorites(id);
@@ -278,10 +288,10 @@ test("dangerous flow: confirm once, expiry, cancel path", async () => {
   assert.equal(ssh.execCalls.length, 1, "expired confirm refused");
   // Harmless mention runs without confirmation.
   const id = await serverId(store);
-  await bot.handleUpdate(cb(`v1:srv:${id}`)); // summary gather = 1 SSH call
+  await bot.handleUpdate(cb(`v1:conn:${id}`)); // no info gather on connect
   await bot.handleUpdate(msg("/oneshot echo reboot"));
-  assert.equal(ssh.execCalls.length, 3);
-  assert.equal(ssh.execCalls[2].command, "echo reboot");
+  assert.equal(ssh.execCalls.length, 2);
+  assert.equal(ssh.execCalls[1].command, "echo reboot");
 });
 
 test("wizard shows steps and summary before testing/saving", async () => {
@@ -319,7 +329,7 @@ test("direction audit: no Persian line starts with English", async () => {
   const id = await serverId(store);
   ssh.execResult = { stdout: "خروجی\n", stderr: "", code: 0, cwd: "/root" };
   await bot.handleUpdate(msg("/menu"));
-  await bot.handleUpdate(cb(`v1:srv:${id}`));
+  await bot.handleUpdate(cb(`v1:conn:${id}`));
   await bot.handleUpdate(msg("/status"));
   await bot.handleUpdate(msg("/pins"));
   await bot.handleUpdate(cb("v1:help"));
@@ -396,7 +406,7 @@ test("attack regressions: stale buttons, confirm cancel, expired secret", async 
   await bot.handleUpdate(msg("/repeat"));
   assert.equal(ssh.execCalls[ssh.execCalls.length - 1].command, "echo second");
   // Typing during a danger prompt cancels it; old confirm is dead.
-  await bot.handleUpdate(cb(`v1:srv:${id}`));
+  await bot.handleUpdate(cb(`v1:conn:${id}`));
   await bot.handleUpdate(msg("rm /tmp/x"));
   const dangerData = buttonData(tg, "بله، اجرا کن");
   await bot.handleUpdate(msg("echo harmless"));

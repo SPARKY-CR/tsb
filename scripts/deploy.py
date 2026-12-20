@@ -108,8 +108,38 @@ def filter_applied_alters(sql, columns_by_table):
     columns_by_table: {table: {column, ...}} from PRAGMA
     table_info. Everything else passes through unchanged."""
     import re
+    # Strip -- comments first, respecting single-quoted strings:
+    # a semicolon inside a comment (0003 has one) otherwise splits
+    # the comment and leaves its tail as bare SQL that fails the
+    # whole re-run migration (round 40-38).
+    cleaned = []
+    i = 0
+    in_str = False
+    while i < len(sql):
+        ch = sql[i]
+        if in_str:
+            cleaned.append(ch)
+            if ch == "'":
+                if sql[i + 1:i + 2] == "'":
+                    cleaned.append("'")
+                    i += 1
+                else:
+                    in_str = False
+            i += 1
+            continue
+        if ch == "'":
+            in_str = True
+            cleaned.append(ch)
+            i += 1
+            continue
+        if ch == "-" and sql[i + 1:i + 2] == "-":
+            while i < len(sql) and sql[i] != "\n":
+                i += 1
+            continue
+        cleaned.append(ch)
+        i += 1
     kept = []
-    for stmt in sql.split(";"):
+    for stmt in "".join(cleaned).split(";"):
         m = re.search(
             r"ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)",
             stmt, re.IGNORECASE)

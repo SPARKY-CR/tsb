@@ -120,18 +120,26 @@ export class D1Store {
   }
 
   async deleteServer(id) {
-    for (const table of [
+    const tables = [
       "favorites", "snippets", "history", "server_env", "server_startup",
       "alert_config", "schedules",
-    ]) {
-      await this.db
-        .prepare(`DELETE FROM ${table} WHERE server_id = ?`).bind(id).run();
-    }
+    ];
     // Jump references are deliberately NOT cleared: a target
     // whose jump server was deleted must fail closed with
     // jump_missing, never silently reroute to a direct
     // connection the owner did not ask for (round 6).
-    await this.db.prepare("DELETE FROM servers WHERE id = ?").bind(id).run();
+    const statements = [
+      ...tables.map((table) => this.db
+        .prepare(`DELETE FROM ${table} WHERE server_id = ?`).bind(id)),
+      this.db.prepare("DELETE FROM servers WHERE id = ?").bind(id),
+    ];
+    // One D1 batch = one transaction: a failure midway must not
+    // leave a half-wiped server behind (round 40-37).
+    if (typeof this.db.batch === "function") {
+      await this.db.batch(statements);
+      return;
+    }
+    for (const stmt of statements) await stmt.run();
   }
 
   async updateServerTags(id, tags) {

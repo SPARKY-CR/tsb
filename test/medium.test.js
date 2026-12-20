@@ -422,13 +422,13 @@ test("jump: wizard pick, cred routed via jump, delete fails closed", async () =>
   // Deleting the jump server leaves the reference dangling:
   // the target fails closed with jump_missing instead of
   // silently rerouting to a direct connection (round 6).
-  await bot.handleUpdate(cb(`v1:srv:${serverId}`));
+  await bot.handleUpdate(cb(`v1:conn:${serverId}`));
   await bot.handleUpdate(msg("/deleteserver"));
   await bot.handleUpdate(cb(`v1:delok:${serverId}`));
   const after = await store.getServer(inner.id);
   assert.equal(after.jump_server_id, serverId);
   const execsBefore = ssh.execCalls.length;
-  await bot.handleUpdate(cb(`v1:srv:${inner.id}`));
+  await bot.handleUpdate(cb(`v1:conn:${inner.id}`));
   await bot.handleUpdate(msg("/oneshot hostname"));
   assert.equal(ssh.execCalls.length, execsBefore,
     "no direct connection was attempted");

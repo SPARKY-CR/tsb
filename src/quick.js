@@ -7,6 +7,8 @@
 // code block exactly as before. Nothing here changes the server:
 // every command is read-only.
 
+import { collapseProgressLines, stripAnsi } from "./session.js";
+
 export const QUICK_SCRIPTS = {
   status: [
     "if [ -r /proc/uptime ]; then",
@@ -170,14 +172,21 @@ export function usageBar(pct) {
 }
 
 /**
- * Tidies raw command output for display: normalizes line endings,
- * drops trailing spaces, trims leading/trailing blank lines and
+ * Tidies raw command output for display: strips ANSI/OSC escape
+ * sequences (colour, hyperlink and window-title payloads must
+ * never reach a card or file), normalizes line endings, drops
+ * trailing spaces, trims leading/trailing blank lines and
  * collapses runs of blank lines to a single empty line. The
- * content itself is untouched.
+ * visible content itself is untouched.
  */
 export function tidyOutput(text) {
-  return String(text ?? "")
-    .replace(/\r\n?/g, "\n")
+  return collapseProgressLines(stripAnsi(String(text ?? "")
+    // Bidi overrides/isolates and BOM from a hostile server can
+    // visually reorder card lines (fake status lines); they have
+    // no legitimate place in terminal output (round 40-28).
+    // stripAnsi drops them too; this also covers any that were
+    // split around a removed escape sequence.
+    .replace(/[\u202a-\u202e\u2066-\u2069\ufeff]/g, "")))
     .split("\n")
     .map((line) => line.replace(/[ \t]+$/, ""))
     .join("\n")

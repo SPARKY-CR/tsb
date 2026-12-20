@@ -48,9 +48,13 @@ settings changes). Your server, your responsibility.
 
 ### Servers and commands
 
-- Server list with reachability dot and last-check time; tapping a
-  server shows a clean summary card (OS, kernel, uptime, load, CPU,
-  RAM, disk, address/port/user/current folder) — `/info`.
+- Home (`/start`) is the host list, like a normal SSH client: a
+  profile per server (reachability dot, last check, address, port,
+  user, tags, open sessions). Tapping a host connects its session
+  and shows the summary card (`/info`); `/exit` disconnects that
+  session and returns home, other servers' sessions stay open.
+  A typed command at home runs nowhere — tap a host first;
+  `/menu` shows where you are (home, or inside a named server).
 - One permanent message per command: a single waiting/progress
   card (with an ASCII progress bar for transfers) edits itself
   into the final output card; long output arrives as a file only.
@@ -119,7 +123,9 @@ settings changes). Your server, your responsibility.
   password-encrypted file; restore can replace or merge. No secret
   is ever plaintext in the backup file.
 - **Import from sv** `/importsv`: bring your servers in from the
-  sv Termux SSH manager backup or export file.
+  sv Termux SSH manager backup or export file. The file after
+  `/importsv` always enters the import flow, never a server
+  upload; repeating `/importsv` resets the flow to the file step.
 - **Jump host**: one bastion per server. The bot opens a
   `direct-tcpip` channel through the jump host and speaks SSH to
   the target itself, so target credentials never reach the bastion.

@@ -335,7 +335,7 @@ test("R7: output collect cap; multi hostkey and jump-missing are precise", async
 test("R7: multi env values masked; duplicate names disambiguated by host", async () => {
   const { store, tg, ssh, bot, serverId } = await claimed();
   await addServer(bot, { name: "خانه", host: "203.0.113.11" });
-  await bot.handleUpdate(cb(`v1:srv:${serverId}`));
+  await bot.handleUpdate(cb(`v1:conn:${serverId}`));
   await bot.handleUpdate(msg("/env add FAKE_TOKEN"));
   await bot.handleUpdate(msg("fake-env-value-123"));
   ssh.execHandler = async (command, opts, cred) => ({
@@ -576,6 +576,7 @@ test("R9: restore payload attacks — huge, bad pin/cwd/name, duplicates, settin
   assert.equal(deduped.servers[0].env.length, 1);
 
   const { store, tg, bot } = await claimed();
+  await store.setSettings({ git: false, clock: true });
   await restoreFlow(bot, tg, payloadOf([payloadServer()], {
     settings: {
       headerStyle: "<script>", git: "yes", tookThresholdSec: 999,
@@ -583,10 +584,12 @@ test("R9: restore payload attacks — huge, bad pin/cwd/name, duplicates, settin
     },
   }), "replace");
   const settings = await store.getSettings();
-  assert.equal(settings.headerStyle, "prompt",
-    "injected settings normalised to defaults");
-  assert.equal(settings.git, true);
-  assert.equal(settings.tookThresholdSec, 3);
+  // Round 40-29: an all-invalid settings object counts as "no
+  // settings" and must not reset the owner's choices to
+  // defaults (or persist any injected key).
+  assert.equal(settings.git, false,
+    "injected settings do not reset owner choices");
+  assert.equal(settings.clock, true);
   assert.ok(!("evil" in settings));
 });
 
@@ -684,12 +687,12 @@ test("R10: history rerun dangerous confirms; history stays on its server; monoto
   await addServer(bot, { name: "دوم", host: "203.0.113.11" });
   const second = (await store.listServers())
     .find((sv) => sv.host === "203.0.113.11");
-  await bot.handleUpdate(cb(`v1:srv:${serverId}`));
+  await bot.handleUpdate(cb(`v1:conn:${serverId}`));
   await bot.handleUpdate(msg("/oneshot echo alpha-fake"));
   await bot.handleUpdate(msg("/history"));
   const histButton = tg.lastSent().keyboard.flat()
     .find((b) => b.callback_data.startsWith("v1:hist:"));
-  await bot.handleUpdate(cb(`v1:srv:${second.id}`));
+  await bot.handleUpdate(cb(`v1:conn:${second.id}`));
   await bot.handleUpdate(cb(histButton.callback_data));
   assert.equal(ssh.execCalls.at(-1).cred.host, "203.0.113.10",
     "history rerun runs on its own server, not the selected one");
@@ -701,7 +704,7 @@ test("R10: history rerun dangerous confirms; history stays on its server; monoto
       { command: "rm -rf /tmp/x" }, CRED_KEY, `hist:${dangerId}`),
     created_at: Date.now() + 1000,
   }, 200);
-  await bot.handleUpdate(cb(`v1:srv:${serverId}`));
+  await bot.handleUpdate(cb(`v1:conn:${serverId}`));
   await bot.handleUpdate(msg("/history"));
   const dangerButton = tg.lastSent().keyboard.flat()
     .find((b) => b.callback_data === `v1:hist:${dangerId}`);
@@ -754,7 +757,8 @@ test("R10: host-key rerun keeps snippet no-record and masking contract", async (
   await bot.handleUpdate(msg("/snippet echoer"));
   await bot.handleUpdate(msg("fake-var-999"));
   assert.match(tg.allText(), /کلید میزبان/);
-  await bot.handleUpdate(cb(`v1:hkok:${serverId}`));
+  await bot.handleUpdate(cb(tg.lastCard().keyboard.flat()
+    .find((b) => b.callback_data.startsWith("v1:hkok:")).callback_data));
   assert.equal(calls, 2, "command reran after host-key confirm");
   assert.ok(!tg.allText().includes("fake-var-999"),
     "value still masked after the host-key rerun");

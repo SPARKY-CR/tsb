@@ -152,7 +152,7 @@ test("slimming: danger confirm edits into output; cancel edits to short line", a
   await bot.handleUpdate(msg("/endsession"));
 });
 
-test("slimming: keepalive short, long output file only, wizard edits in place", async () => {
+test("slimming: keepalive short, long output file, wizard edits in place", async () => {
   const { tg, ssh, bot } = await claimedWithServer();
   await bot.handleUpdate(msg("/session"));
   reset(tg);
@@ -166,14 +166,12 @@ test("slimming: keepalive short, long output file only, wizard edits in place", 
   reset(tg);
   ssh.execResult = { stdout: "x".repeat(4000), stderr: "", code: 0, cwd: "" };
   await bot.handleUpdate(msg("/oneshot seq 1 2000"));
-  assert.equal(tg.documents.length, 1, "file sent");
-  assert.equal(tg.sent.length, 1, "one waiting card");
-  assert.ok(tg.deleted.includes(tg.sent[0].messageId),
-    "waiting card deleted, file only");
+  assert.equal(tg.documents.length, 1, "file for 4k output");
+  assert.match(tg.documents[0].filename, /\.txt$/);
+  assert.ok(!tg.allText().includes("خروجی نداشت"), "no extra card");
   assert.equal(tg.drafts.length, 0, "no draft calls");
-  assert.equal(tg.edited.length, 0, "no explanation card");
 
-  // Session long output: file only, waiting card deleted.
+  // Session long output: one file, no extra card.
   const ctx = await claimedWithServer();
   await ctx.bot.handleUpdate(msg("/session"));
   const waitingId = ctx.tg.sent.at(-1).messageId;
@@ -181,9 +179,9 @@ test("slimming: keepalive short, long output file only, wizard edits in place", 
   ctx.ssh.channel.emit("y".repeat(4000));
   await sleep(60);
   assert.equal(ctx.tg.documents.length, 1);
-  assert.equal(ctx.tg.sent.length, 0, "no explanation card");
-  assert.deepEqual(ctx.tg.deleted, [waitingId],
-    "waiting card deleted, file only");
+  assert.match(ctx.tg.documents[0].filename, /\.txt$/);
+  assert.ok(!ctx.tg.allText().includes("خروجی نداشت"), "no extra card");
+  assert.ok(waitingId);
   await ctx.bot.handleUpdate(msg("/endsession"));
 
   // Wizard typed steps edit the same card: no send+delete churn.

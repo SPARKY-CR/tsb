@@ -28,6 +28,7 @@
 //   imported when a credential arrives another way.
 
 import { isValidHost, isValidPort, isValidUser } from "./security.js";
+import { pbkdf2Sha256 } from "./pbkdf2.js";
 
 // ------------------------------------------------------------ caps
 export const SV_MAX_ENTRIES = 200; // archive entries, all kinds
@@ -150,19 +151,48 @@ function hostRecord(fields) {
   };
 }
 
+function hostPatternMatches(pattern, name) {
+  const source = pattern
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*")
+    .replace(/\?/g, ".");
+  return new RegExp(`^${source}$`, "i").test(name);
+}
+
+function hostBlockMatches(patterns, name) {
+  let positive = false;
+  for (const pattern of patterns) {
+    if (pattern.startsWith("!")) {
+      if (hostPatternMatches(pattern.slice(1), name)) return false;
+    } else if (hostPatternMatches(pattern, name)) {
+      positive = true;
+    }
+  }
+  return positive;
+}
+
 /** Parses sv_hosts (ssh_config Host blocks + "#sv key=value"
- * metadata). Wildcard/negated/multi-pattern Host blocks and Match
- * blocks are skipped, first option wins (ssh semantics, and what
- * sv itself reads). Returns host records; validation of each
- * record happens in buildSvPayload. */
+ * metadata). A single-pattern Host block is a server; wildcard,
+ * negated and multi-pattern blocks (above all "Host *") are
+ * defaults, not servers, and supply HostName/Port/User/
+ * IdentityFile/ProxyJump to every server they match. Matching
+ * and precedence follow ssh_config: patterns match the Host
+ * alias, and the first value obtained in file order wins, so a
+ * trailing "Host *" fills gaps while an earlier one overrides.
+ * Match blocks are skipped (their conditions cannot be evaluated
+ * here). "#sv" metadata belongs to its own server block only.
+ * Returns host records; validation of each record happens in
+ * buildSvPayload. */
 export function parseSvHosts(text) {
   if (typeof text !== "string" || text.length > SV_MAX_TEXT_CHARS) {
     return [];
   }
-  const hosts = [];
+  const blocks = [];
   let cur = null;
+  let specific = 0;
+  let defaults = 0;
   const flush = () => {
-    if (cur && hosts.length < SV_MAX_HOSTS) hosts.push(hostRecord(cur));
+    if (cur && !cur.ignored) blocks.push(cur);
     cur = null;
   };
   for (const rawLine of text.split("\n")) {
@@ -172,26 +202,38 @@ export function parseSvHosts(text) {
     const head = trimmed.match(/^(host|match)(?:[\s=]+(.*))?$/i);
     if (head) {
       flush();
-      const patterns = (head[2] ?? "").trim().split(/\s+/).filter(Boolean);
-      if (head[1].toLowerCase() === "host" && patterns.length === 1 &&
-          !/[*?!]/.test(patterns[0])) {
-        cur = { name: patterns[0] };
+      const patterns = (head[2] ?? "").trim().split(/\s+/)
+        .filter(Boolean);
+      if (head[1].toLowerCase() !== "host" || !patterns.length ||
+          patterns.length > 20 ||
+          patterns.some((pattern) => pattern.length > 253)) {
+        cur = { ignored: true };
+      } else if (patterns.length === 1 && !/[*?!]/.test(patterns[0])) {
+        specific += 1;
+        cur = specific <= SV_MAX_HOSTS
+          ? { name: patterns[0], fields: {}, meta: {} }
+          : { ignored: true };
+      } else {
+        defaults += 1;
+        cur = defaults <= 50
+          ? { patterns, fields: {}, meta: {} }
+          : { ignored: true };
       }
       continue;
     }
-    if (!cur) continue;
+    if (!cur || cur.ignored) continue;
     if (trimmed.startsWith("#sv ") || trimmed.startsWith("#sv\t")) {
       const meta = trimmed.slice(4).trim();
       const eq = meta.indexOf("=");
       if (eq >= 1) {
         const key = meta.slice(0, eq).trim().toLowerCase();
         const value = meta.slice(eq + 1).trim();
-        if (key === "fav" && cur.favorite === undefined) {
-          cur.favorite = value;
-        } else if (key === "tags" && cur.tags === undefined) {
-          cur.tags = value;
-        } else if (key === "note" && cur.note === undefined) {
-          cur.note = value;
+        if (key === "fav" && cur.meta.favorite === undefined) {
+          cur.meta.favorite = value;
+        } else if (key === "tags" && cur.meta.tags === undefined) {
+          cur.meta.tags = value;
+        } else if (key === "note" && cur.meta.note === undefined) {
+          cur.meta.note = value;
         }
       }
       continue;
@@ -204,16 +246,35 @@ export function parseSvHosts(text) {
     // the first token is not part of the value sv would use.
     const value = opt[2].trim().split(/\s+/)[0]
       .replace(/^"(.*)"$/, "$1").replace(/^'(.*)'$/, "$1");
-    if (key === "hostname" && cur.host === undefined) cur.host = value;
-    else if (key === "port" && cur.port === undefined) cur.port = value;
-    else if (key === "user" && cur.user === undefined) cur.user = value;
-    else if (key === "identityfile" && cur.key === undefined) cur.key = value;
-    else if (key === "proxyjump" && cur.jump === undefined) cur.jump = value;
-    if (hosts.length > SV_MAX_HOSTS) break;
+    const field = {
+      hostname: "host", port: "port", user: "user",
+      identityfile: "key", proxyjump: "jump",
+    }[key];
+    if (field && cur.fields[field] === undefined) {
+      cur.fields[field] = value;
+    }
   }
   flush();
-  for (const host of hosts) {
+  const hosts = [];
+  for (const block of blocks) {
+    if (!block.name) continue;
+    const merged = { name: block.name, ...block.meta };
+    for (const candidate of blocks) {
+      if (candidate !== block &&
+          (!candidate.patterns ||
+            !hostBlockMatches(candidate.patterns, block.name))) {
+        continue;
+      }
+      for (const field of ["host", "port", "user", "key", "jump"]) {
+        if (merged[field] === undefined &&
+            candidate.fields[field] !== undefined) {
+          merged[field] = candidate.fields[field];
+        }
+      }
+    }
+    const host = hostRecord(merged);
     if (!host.host) host.host = host.name;
+    hosts.push(host);
   }
   return hosts.slice(0, SV_MAX_HOSTS);
 }
@@ -279,6 +340,10 @@ export function parseSvExport(text) {
   const hosts = [];
   for (const row of rows.slice(1)) {
     if (row.every((c) => c.trim() === "")) continue;
+    // Extra/missing columns mean the row is not the export shape
+    // the header claims; guessing which column is the key could
+    // bind the wrong credential (round 40-11).
+    if (row.length !== 5) return null;
     const [name, host, port, user, key] = row;
     hosts.push(hostRecord({ name, host, port, user, key }));
     if (hosts.length >= SV_MAX_HOSTS) break;
@@ -288,22 +353,21 @@ export function parseSvExport(text) {
 
 // ------------------------------------------------------------ sealed
 
-async function pbkdf2Bits(password, salt, iterations, bits) {
-  const material = await crypto.subtle.importKey(
-    "raw", new TextEncoder().encode(String(password)),
-    "PBKDF2", false, ["deriveBits"]);
-  const derived = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", hash: "SHA-256", salt, iterations },
-    material, bits);
-  return new Uint8Array(derived);
+// Workers WebCrypto refuses PBKDF2 above 100,000 iterations and
+// sv seals at 600,000, so derivation goes through pbkdf2.js
+// (native at/below the cap, chunked manual above it; runChunk
+// may execute chunks in separate Worker invocations).
+async function pbkdf2Bits(password, salt, iterations, bits, runChunk) {
+  return pbkdf2Sha256(
+    String(password), salt, iterations, bits / 8, runChunk);
 }
 
 /** openssl enc -aes-256-cbc -pbkdf2 -md sha256 -S saltHex:
  * PBKDF2(password, saltBytes, iter, 48) = key32 + iv16. */
-async function aesCbcDecrypt(password, saltBytes, iterations, cipher) {
+async function aesCbcDecrypt(password, saltBytes, iterations, cipher, runChunk) {
   if (!cipher.length || cipher.length % 16 !== 0) return null;
   try {
-    const keyIv = await pbkdf2Bits(password, saltBytes, iterations, 384);
+    const keyIv = await pbkdf2Bits(password, saltBytes, iterations, 384, runChunk);
     const key = await crypto.subtle.importKey(
       "raw", keyIv.slice(0, 32), { name: "AES-CBC" }, false, ["decrypt"]);
     const plain = await crypto.subtle.decrypt(
@@ -328,6 +392,10 @@ function parseVaultEntries(text) {
         /[\u0000-\u0008\u000b-\u001f\u007f]/.test(password)) {
       return null;
     }
+    // A duplicated name with a different password is ambiguous:
+    // silently keeping the last one could import a credential
+    // the owner did not mean for this server (round 40-11).
+    if (entries.has(name) && entries.get(name) !== password) return null;
     entries.set(name, password);
     if (entries.size > 500) return null;
   }
@@ -337,14 +405,48 @@ function parseVaultEntries(text) {
 const isGzip = (bytes) =>
   bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
 
+
+const isZipBytes = (bytes) =>
+  bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b &&
+  bytes[2] === 0x03 && bytes[3] === 0x04;
+const isTarBytes = (bytes) =>
+  bytes.length >= 512 && bytes.length % 512 === 0 &&
+  decodeText(bytes.slice(257, 262)) === "ustar";
+
+/** A .svbak plaintext is an archive: base64 of a tar.gz in the
+ * canonical sv, but accept the raw archive bytes and a header
+ * line above the base64 too, so a backup written by another sv
+ * version still opens. Returns { kind:"tar", bytes,
+ * archiveKind } or null. */
+function archiveFromPlaintext(plain) {
+  const direct = isGzip(plain) ? "targz"
+    : isZipBytes(plain) ? "zip"
+    : isTarBytes(plain) ? "tar" : null;
+  if (direct) return { kind: "tar", bytes: plain, archiveKind: direct };
+  const text = decodeText(plain);
+  if (text === null) return null;
+  const lines = text.split("\n").map((line) => line.trim())
+    .filter(Boolean);
+  // Canonical: one base64 body. Variant: a header line (anything
+  // that is not base64) above the body.
+  const body = lines.length > 1 && !/^[A-Za-z0-9+/=_-]+$/.test(lines[0])
+    ? lines.slice(1).join("") : lines.join("");
+  const bytes = base64ToBytes(body);
+  if (!bytes) return null;
+  const kind = isGzip(bytes) ? "targz"
+    : isZipBytes(bytes) ? "zip"
+    : isTarBytes(bytes) ? "tar" : null;
+  return kind ? { kind: "tar", bytes, archiveKind: kind } : null;
+}
+
 /** Opens an sv sealed file (vault.enc or .svbak, v2 or legacy v1)
  * with a password. Returns { kind:"tar", bytes } for a backup
  * bundle, { kind:"vault", entries:Map } for a password vault, or
  * null for a wrong password / tampered / foreign file (one clean
  * error, like decryptBackup). The v2 HMAC is verified before any
  * decryption. */
-export async function openSvSealed(bytes, password) {
-  const detailed = await openSvSealedDetailed(bytes, password);
+export async function openSvSealed(bytes, password, runChunk = null) {
+  const detailed = await openSvSealedDetailed(bytes, password, runChunk);
   return detailed.ok ? detailed.result : null;
 }
 
@@ -353,7 +455,7 @@ export async function openSvSealed(bytes, password) {
  * { ok:true, result } | { ok:false, reason:
  *   "wrong-password" | "bad-format" | "too-large" |
  *   "iterations" } */
-export async function openSvSealedDetailed(bytes, password) {
+export async function openSvSealedDetailed(bytes, password, runChunk = null) {
   const fail = (reason) => ({ ok: false, reason });
   const pass = (result) => ({ ok: true, result });
   try {
@@ -367,9 +469,11 @@ export async function openSvSealedDetailed(bytes, password) {
       // Legacy: v1 vault or legacy .svbak, same openssl envelope.
       if (bytes.length < 32) return fail("bad-format");
       const plain = await aesCbcDecrypt(
-        password, bytes.slice(8, 16), SV_V1_ITERATIONS, bytes.slice(16));
+        password, bytes.slice(8, 16), SV_V1_ITERATIONS, bytes.slice(16),
+        runChunk);
       if (!plain) return fail("wrong-password");
-      if (isGzip(plain)) return pass({ kind: "tar", bytes: plain });
+      const archive = archiveFromPlaintext(plain);
+      if (archive) return pass(archive);
       const text = decodeText(plain);
       if (text === null || !text.startsWith("SVVAULT1\n")) {
         return fail("wrong-password");
@@ -416,8 +520,8 @@ export async function openSvSealedDetailed(bytes, password) {
         await crypto.subtle.digest(
           "SHA-256", new TextEncoder().encode(`${saltSpelling}mac`))))
         .slice(0, 16);
-      const macKeyBytes = (await pbkdf2Bits(
-        password, hexToBytes(macSaltHex), iterations, 384)).slice(0, 32);
+      const macKeyBytes = await pbkdf2Bits(
+        password, hexToBytes(macSaltHex), iterations, 256, runChunk);
       const macKey = await crypto.subtle.importKey(
         "raw", macKeyBytes, { name: "HMAC", hash: "SHA-256" },
         false, ["sign"]);
@@ -436,20 +540,18 @@ export async function openSvSealedDetailed(bytes, password) {
     }
     if (diff !== 0) return fail("wrong-password");
     const plain = await aesCbcDecrypt(
-      password, hexToBytes(saltHex), iterations, cipher);
-    if (!plain) return fail("wrong-password");
+      password, hexToBytes(saltHex), iterations, cipher, runChunk);
+    // The MAC already verified, so the password is right: any
+    // shape problem from here is a format problem, never a
+    // wrong-password claim.
+    if (!plain) return fail("bad-format");
+    const archive = archiveFromPlaintext(plain);
+    if (archive) return pass(archive);
     const plainText = decodeText(plain);
-    if (plainText === null) return fail("wrong-password");
-    // A .svbak plaintext is base64 of the tar.gz; a vault plaintext
-    // is name<TAB>password lines. Base64 that decodes to gzip
-    // magic decides, never the filename.
-    const tarBytes = base64ToBytes(plainText.trim());
-    if (tarBytes && isGzip(tarBytes)) {
-      return pass({ kind: "tar", bytes: tarBytes });
-    }
+    if (plainText === null) return fail("bad-format");
     const entries = parseVaultEntries(plainText);
     return entries ? pass({ kind: "vault", entries })
-      : fail("wrong-password");
+      : fail("bad-format");
   } catch {
     return fail("bad-format");
   }
@@ -459,15 +561,15 @@ export async function openSvSealedDetailed(bytes, password) {
  * password result) with surrounding whitespace trimmed: a stray
  * space from the phone keyboard must not read as a wrong
  * password. sv itself preserves spaces, so the exact form wins. */
-export async function openSvSealedTolerant(bytes, password) {
-  const first = await openSvSealedDetailed(bytes, password);
+export async function openSvSealedTolerant(bytes, password, runChunk = null) {
+  const first = await openSvSealedDetailed(bytes, password, runChunk);
   if (first.ok || first.reason !== "wrong-password" ||
       typeof password !== "string") {
     return first;
   }
   const trimmed = password.trim();
   if (!trimmed || trimmed === password) return first;
-  return openSvSealedDetailed(bytes, trimmed);
+  return openSvSealedDetailed(bytes, trimmed, runChunk);
 }
 
 // ------------------------------------------------------------ archives
@@ -478,7 +580,7 @@ export async function openSvSealedTolerant(bytes, password) {
  * path that refuses the whole archive (absolute, traversal,
  * control/bidi, backslash). */
 function allowedArchivePath(rawPath) {
-  if (typeof rawPath !== "string" || !rawPath || rawPath.length > 512 ||
+  if (typeof rawPath !== "string" || !rawPath || rawPath.length > 4096 ||
       CONTROL_RE.test(rawPath) || rawPath.includes("\\")) {
     return null;
   }
@@ -488,12 +590,16 @@ function allowedArchivePath(rawPath) {
   const segments = path.split("/").filter((s) => s !== "" && s !== ".");
   if (segments.some((s) => s === "..")) return null;
   const joined = segments.join("/");
-  if (joined === ".ssh/sv_hosts" || joined === "sv_hosts") return "sv_hosts";
-  if (joined === ".config/sv/vault.enc" || joined === "vault.enc") {
-    return "vault.enc";
+  const base = segments[segments.length - 1] ?? "";
+  if (base === "sv_hosts") return "sv_hosts";
+  if (base === "vault.enc") return "vault.enc";
+  const inKeys = segments.slice(0, -1).includes("keys");
+  const keyLike = /\.(?:key|pem)$/i.test(base) ||
+    /^id_(?:rsa|ed25519|ecdsa|dsa)(?:\..*)?$/.test(base);
+  if ((inKeys || keyLike) && base.length <= 128 &&
+      !base.endsWith(".pub")) {
+    return `keys/${base}`;
   }
-  const keyMatch = joined.match(/^(?:\.ssh\/keys|keys)\/([^/]+)$/);
-  if (keyMatch && keyMatch[1].length <= 128) return `keys/${keyMatch[1]}`;
   return "ignore";
 }
 
@@ -526,6 +632,44 @@ export async function parseTarGz(bytes) {
   return parseTar(tar);
 }
 
+/** Parses one pax extended/global header body ("<len> key=value\n"
+ * records). Returns a Map, or null when a record is malformed:
+ * a tolerated header must still be unambiguous. */
+function parsePaxRecords(bytes) {
+  const text = decodeText(bytes);
+  if (text === null || bytes.length > 65536) return null;
+  const records = new Map();
+  let at = 0;
+  while (at < text.length) {
+    const space = text.indexOf(" ", at);
+    if (space === -1 || space - at > 10) return null;
+    const lengthText = text.slice(at, space);
+    if (!/^\d+$/.test(lengthText)) return null;
+    const length = Number(lengthText);
+    if (length < lengthText.length + 3 || at + length > text.length ||
+        text[at + length - 1] !== "\n") return null;
+    const record = text.slice(space + 1, at + length - 1);
+    const eq = record.indexOf("=");
+    if (eq < 1) return null;
+    const key = record.slice(0, eq);
+    const value = record.slice(eq + 1);
+    if (!/^[A-Za-z0-9_.-]{1,64}$/.test(key) || CONTROL_RE.test(value) ||
+        records.has(key)) return null;
+    records.set(key, value);
+    if (records.size > 64) return null;
+    at += length;
+  }
+  return records;
+}
+
+function gnuLongName(bytes) {
+  if (bytes.length > 65536) return null;
+  const text = decodeText(bytes);
+  if (text === null) return null;
+  const clean = text.replace(/\0+$/, "");
+  return clean && !clean.includes("\0") ? clean : null;
+}
+
 /** Parses a plain (uncompressed) tar bundle; same rules as
  * parseTarGz. */
 export function parseTar(tar) {
@@ -537,12 +681,26 @@ export function parseTar(tar) {
   let entries = 0;
   let at = 0;
   let sawEnd = false;
+  // A pax "path" record (type x) or GNU longname (type L) names
+  // the NEXT entry; both are routine in archives written by a
+  // modern tar for paths over 100 chars and must not refuse the
+  // whole bundle. The override is still run through
+  // allowedArchivePath, so a long traversal path refuses exactly
+  // like a short one. Pax wins over GNU when both are present.
+  let pendingPaxPath = null;
+  let pendingGnuPath = null;
+  let pendingPaxSize = null;
   const field = (start, length) =>
     decodeText(tar.slice(at + start, at + start + length))
       ?.replace(/\0.*$/, "") ?? null;
   while (at + 512 <= tar.length) {
     const block = tar.slice(at, at + 512);
-    if (block.every((b) => b === 0)) { sawEnd = true; break; }
+    if (block.every((b) => b === 0)) {
+      if (pendingPaxPath !== null || pendingGnuPath !== null ||
+          pendingPaxSize !== null) return null;
+      sawEnd = true;
+      break;
+    }
     entries += 1;
     if (entries > SV_MAX_ENTRIES) return null;
     // Header checksum: sum of the block with the checksum field
@@ -566,21 +724,49 @@ export function parseTar(tar) {
       ? parseInt(sizeText.trim() || "0", 8) : NaN;
     if (!Number.isInteger(size) || size < 0) return null;
     const type = String.fromCharCode(tar[at + 156]);
-    const path = prefix ? `${prefix}/${name}` : name;
+    const headerPath = prefix ? `${prefix}/${name}` : name;
     const dataAt = at + 512;
     if (dataAt + size > tar.length) return null;
-    if (type === "5") {
-      // Directory: path must still be safe, contents none.
-      if (allowedArchivePath(path.replace(/\/$/, "")) === null) return null;
-    } else if (type === "0" || type === "\0") {
-      const key = allowedArchivePath(path);
-      if (key === null) return null;
-      if (key !== "ignore" &&
-          !collectArchiveFile(out, key, tar.slice(dataAt, dataAt + size))) {
-        return null;
+    const data = tar.slice(dataAt, dataAt + size);
+    if (type === "x" || type === "g") {
+      const records = parsePaxRecords(data);
+      if (!records) return null;
+      if (type === "x") {
+        if (records.has("path")) pendingPaxPath = records.get("path");
+        if (records.has("size")) {
+          const paxSize = records.get("size");
+          if (!/^\d+$/.test(paxSize)) return null;
+          pendingPaxSize = Number(paxSize);
+        }
+      }
+      // A global header (g) carries archive-wide metadata such
+      // as a comment; it names no entry and is simply tolerated.
+    } else if (type === "L" || type === "K") {
+      const longName = gnuLongName(data);
+      if (longName === null) return null;
+      if (type === "L") pendingGnuPath = longName;
+      // K is a long link target; the following entry still has
+      // to be a regular file or directory to be accepted.
+    } else if (type === "5" || type === "0" || type === "\0") {
+      if (pendingPaxSize !== null && pendingPaxSize !== size) return null;
+      const path = pendingPaxPath ?? pendingGnuPath ?? headerPath;
+      pendingPaxPath = null;
+      pendingGnuPath = null;
+      pendingPaxSize = null;
+      if (type === "5") {
+        // Directory: path must still be safe, contents none.
+        if (allowedArchivePath(path.replace(/\/$/, "")) === null) {
+          return null;
+        }
+      } else {
+        const key = allowedArchivePath(path);
+        if (key === null) return null;
+        if (key !== "ignore" && !collectArchiveFile(out, key, data)) {
+          return null;
+        }
       }
     } else {
-      // Links, devices, fifos, pax/gnu extensions: refuse whole.
+      // Links, devices, fifos and other extensions: refuse whole.
       return null;
     }
     at = dataAt + Math.ceil(size / 512) * 512;
@@ -817,8 +1003,10 @@ export function sniffSvBytes(bytes) {
 // ------------------------------------------------------------ payload
 
 const NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,39}$/u;
+// BEGIN/END labels must match: a mismatched pair is a corrupt or
+// spliced key file, not a credential to store (round 40-11).
 const PRIVATE_KEY_RE =
-  /^-----BEGIN (?:OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY-----[\s\S]*-----END (?:OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY-----$/;
+  /^-----BEGIN ((?:OPENSSH |RSA |EC |ENCRYPTED )?PRIVATE KEY)-----[\s\S]*-----END \1-----$/;
 
 function keyBasename(path) {
   const clean = String(path ?? "").trim().replace(/\/+$/, "");
@@ -826,12 +1014,22 @@ function keyBasename(path) {
   return idx === -1 ? clean : clean.slice(idx + 1);
 }
 
-function usablePrivateKey(text) {
-  if (typeof text !== "string" || text.length > 32768) return null;
+/** Classifies a key file sv pointed at:
+ * { status:"ok", key } | { status:"encrypted" } |
+ * { status:"garbage" }. An encrypted key (PKCS#8-encrypted,
+ * legacy PEM headers, or an OpenSSH cipher other than "none")
+ * cannot be imported: sv carries no passphrase for it, so storing
+ * it would brick the server. It is reported as its own skip
+ * reason instead of a generic "no credential", as is a file that
+ * is present but is not a private key at all. */
+function classifyPrivateKey(text) {
+  if (typeof text !== "string" || text.length > 32768) {
+    return { status: "garbage" };
+  }
   const clean = text.trim();
-  if (!PRIVATE_KEY_RE.test(clean) || CONTROL_RE.test(
-      clean.replace(/[\n\r\t]/g, ""))) {
-    return null;
+  const label = clean.match(PRIVATE_KEY_RE)?.[1];
+  if (!label || CONTROL_RE.test(clean.replace(/[\n\r\t]/g, ""))) {
+    return { status: "garbage" };
   }
   // Body lines are base64 (plus traditional PEM header lines such
   // as DEK-Info); anything else is not a key file we should store.
@@ -839,9 +1037,91 @@ function usablePrivateKey(text) {
   for (const line of lines.slice(1, -1)) {
     if (line === "" || /^[A-Za-z0-9+/=]+$/.test(line) ||
         /^[A-Za-z][A-Za-z0-9-]*: [ -~]+$/.test(line)) continue;
-    return null;
+    return { status: "garbage" };
   }
-  return `${clean}\n`;
+  if (label.startsWith("ENCRYPTED") ||
+      /^Proc-Type:\s*4,ENCRYPTED/im.test(clean) ||
+      /^DEK-Info:/im.test(clean)) {
+    return { status: "encrypted" };
+  }
+  if (label.startsWith("OPENSSH")) {
+    const body = lines.slice(1, -1)
+      .filter((line) => /^[A-Za-z0-9+/=]+$/.test(line)).join("");
+    const raw = base64ToBytes(body);
+    if (!raw) return { status: "garbage" };
+    const magic = "openssh-key-v1\0";
+    const isOpenSsh = raw.length > magic.length &&
+      [...magic].every((ch, i) => raw[i] === ch.charCodeAt(0));
+    if (isOpenSsh) {
+      // openssh-key-v1: magic, then ciphername as an SSH string.
+      const at = magic.length;
+      if (at + 4 > raw.length) return { status: "garbage" };
+      const cipherLen = new DataView(
+        raw.buffer, raw.byteOffset + at, 4).getUint32(0);
+      if (cipherLen > 64 || at + 4 + cipherLen > raw.length) {
+        return { status: "garbage" };
+      }
+      const cipher = decodeText(raw.slice(at + 4, at + 4 + cipherLen));
+      if (cipher === null) return { status: "garbage" };
+      if (cipher !== "none") return { status: "encrypted" };
+    }
+  }
+  return { status: "ok", key: `${clean}\n` };
+}
+
+/** Parses a ProxyJump value: "name", "user@name",
+ * "name:port", "user@host:port", "[ipv6]:port", or "none".
+ * Returns { kind:"none" } | { kind:"invalid" } |
+ * { kind:"jump", user, host, port } with user/port null when the
+ * value does not pin them. A comma list is a multi-hop route the
+ * payload shape cannot honour, so it is invalid here rather than
+ * silently shortened to one hop. */
+function parseJumpSpec(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text || /^none$/i.test(text)) return { kind: "none" };
+  if (text.includes(",") || CONTROL_RE.test(text)) {
+    return { kind: "invalid" };
+  }
+  let user = null;
+  let rest = text;
+  const at = text.lastIndexOf("@");
+  if (at !== -1) {
+    user = text.slice(0, at);
+    rest = text.slice(at + 1);
+    if (!isValidUser(user)) return { kind: "invalid" };
+  }
+  let host = rest;
+  let port = null;
+  if (rest.startsWith("[")) {
+    const m = rest.match(/^\[([^\]]+)\](?::(\d{1,5}))?$/);
+    if (!m) return { kind: "invalid" };
+    host = m[1];
+    if (m[2] !== undefined) port = Number(m[2]);
+  } else if (rest.split(":").length === 2) {
+    const [hostPart, portPart] = rest.split(":");
+    if (!/^\d{1,5}$/.test(portPart)) return { kind: "invalid" };
+    host = hostPart;
+    port = Number(portPart);
+  }
+  // A multi-colon rest is a bare IPv6 literal with no port.
+  if (!host || host.includes("/") || host.includes("@") ||
+      (port !== null && !isValidPort(port))) {
+    return { kind: "invalid" };
+  }
+  return { kind: "jump", user, host, port };
+}
+
+/** Included servers a jump spec can mean: the host part matches a
+ * server name or its HostName, and a pinned user/port must match
+ * that server exactly. More than one match is ambiguous and the
+ * dependent is skipped rather than routed by a guess. */
+function jumpMatches(spec, candidates, self) {
+  const wanted = spec.host.toLowerCase();
+  return candidates.filter((candidate) => candidate !== self &&
+    (candidate.name.toLowerCase() === wanted ||
+      candidate.host.toLowerCase() === wanted) &&
+    (!spec.user || candidate.username === spec.user) &&
+    (!spec.port || candidate.port === spec.port));
 }
 
 /** Builds a restore-shaped payload from parsed sv data.
@@ -849,20 +1129,43 @@ function usablePrivateKey(text) {
  * basename to text; vault: Map of server name to password.
  * A server is included only with a credential (its IdentityFile
  * matched by basename, else its vault password) and a jump route
- * that can be honoured exactly (jump names another included
- * server which itself is direct); anything else is counted, never
- * silently imported direct or credential-less. Host/user/port use
- * the wizard's own validators, so private-range hosts the Worker
- * cannot reach are counted invalid instead of bricking the import.
- * Returns { payload, skippedNoCred, skippedInvalid }. */
+ * that can be honoured exactly (the jump matches exactly one
+ * included server which itself is direct); anything else is
+ * counted, never silently imported direct or credential-less.
+ * Host/user/port use the wizard's own validators, so private-range
+ * hosts the Worker cannot reach are counted invalid instead of
+ * bricking the import.
+ * Returns { payload, skippedNoCred, skippedInvalid,
+ * skippedBadKey, skippedEncryptedKey, skippedGarbageKey,
+ * skippedDetails }. skippedBadKey (encrypted + garbage) is a
+ * subset of skippedNoCred: those servers have no usable
+ * credential, and the detail says why. skippedDetails is
+ * [{ name, reason }] with reason one of "invalid", "duplicate",
+ * "no-cred", "missing-key", "encrypted-key", "garbage-key",
+ * "invalid-jump", "over-cap". */
 export function buildSvPayload({ hosts, keys, vault } = {}) {
   const keyMap = keys instanceof Map ? keys : new Map();
   const vaultMap = vault instanceof Map ? vault : new Map();
   const list = Array.isArray(hosts) ? hosts : [];
   let skippedNoCred = 0;
   let skippedInvalid = 0;
+  let skippedEncryptedKey = 0;
+  let skippedGarbageKey = 0;
+  const skippedDetails = [];
+  const noteSkip = (name, reason) => {
+    skippedDetails.push({
+      name: String(name ?? "")
+        .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
+        .trim().slice(0, 40),
+      reason,
+    });
+  };
   const candidates = [];
-  const seenNames = new Set();
+  // Only an ACCEPTED server claims its name: when the first of two
+  // same-name entries is invalid or has no credential, the second
+  // one (with a credential) is the importable server, not a
+  // duplicate to discard.
+  const acceptedNames = new Set();
   for (const host of list.slice(0, SV_MAX_HOSTS)) {
     const name = String(host?.name ?? "").trim();
     const hostname = String(host?.host ?? "").trim();
@@ -871,18 +1174,37 @@ export function buildSvPayload({ hosts, keys, vault } = {}) {
     // malformed one null, which must fail validation, not default.
     const port = host?.port === undefined ? 22 : host.port;
     if (!NAME_RE.test(name) || CONTROL_RE.test(name) ||
-        seenNames.has(name) || !isValidHost(hostname) ||
-        !isValidUser(user) || !isValidPort(port)) {
+        !isValidHost(hostname) || !isValidUser(user) ||
+        !isValidPort(port)) {
       skippedInvalid += 1;
+      noteSkip(name, "invalid");
       continue;
     }
-    seenNames.add(name);
+    if (acceptedNames.has(name)) {
+      skippedInvalid += 1;
+      noteSkip(name, "duplicate");
+      continue;
+    }
     let cred = null;
-    const keyText = host.key
-      ? usablePrivateKey(keyMap.get(keyBasename(host.key))) : null;
-    if (keyText) {
-      cred = { authType: "key", privateKey: keyText };
-    } else {
+    let badKeyReason = null;
+    let missingKey = false;
+    if (host.key) {
+      const keyText = keyMap.get(keyBasename(host.key));
+      if (keyText === undefined) {
+        missingKey = true;
+      } else {
+        const classified = classifyPrivateKey(keyText);
+        if (classified.status === "ok") {
+          cred = { authType: "key", privateKey: classified.key };
+        } else {
+          badKeyReason = classified.status === "encrypted"
+            ? "encrypted-key" : "garbage-key";
+        }
+      }
+    }
+    if (!cred) {
+      // A vault password still rescues a server whose key file is
+      // encrypted or garbage: it can log in by password instead.
       const password = vaultMap.get(name);
       if (typeof password === "string" && password &&
           password.length <= 1024 &&
@@ -892,8 +1214,13 @@ export function buildSvPayload({ hosts, keys, vault } = {}) {
     }
     if (!cred) {
       skippedNoCred += 1;
+      if (badKeyReason === "encrypted-key") skippedEncryptedKey += 1;
+      if (badKeyReason === "garbage-key") skippedGarbageKey += 1;
+      noteSkip(name, badKeyReason ??
+        (missingKey ? "missing-key" : "no-cred"));
       continue;
     }
+    acceptedNames.add(name);
     const tags = cleanTags(host.tags);
     // The bot has no per-server favorite flag; sv's favorite is
     // preserved as a "fav" tag instead of being dropped.
@@ -902,33 +1229,44 @@ export function buildSvPayload({ hosts, keys, vault } = {}) {
     }
     candidates.push({
       name, host: hostname, port, username: user, cred,
-      jumpName: String(host.jump ?? "").trim(), tags,
+      jumpSpec: parseJumpSpec(host.jump),
+      jumpTargetName: null,
+      tags,
     });
   }
   if (list.length > SV_MAX_HOSTS) {
     skippedInvalid += list.length - SV_MAX_HOSTS;
   }
-  // Resolve jumps to a fixpoint: a server whose jump target is not
-  // included, is itself, or itself jumps further (the payload shape
-  // allows one hop) is skipped, which can cascade to its dependents.
+  // Resolve jumps to a fixpoint: a server whose jump matches no
+  // included server, matches several, or whose target itself
+  // jumps further (the payload shape allows one hop) is skipped,
+  // which can cascade to its dependents.
   let changed = true;
   while (changed) {
     changed = false;
-    const byName = new Map(candidates.map((c) => [c.name, c]));
     for (let i = candidates.length - 1; i >= 0; i--) {
-      const jumpName = candidates[i].jumpName;
-      if (!jumpName) continue;
-      const target = byName.get(jumpName);
-      if (!target || target === candidates[i] || target.jumpName) {
+      const candidate = candidates[i];
+      if (candidate.jumpSpec.kind === "none") continue;
+      const matches = candidate.jumpSpec.kind === "jump"
+        ? jumpMatches(candidate.jumpSpec, candidates, candidate)
+        : [];
+      const target = matches.length === 1 ? matches[0] : null;
+      if (!target || target.jumpSpec.kind !== "none") {
         candidates.splice(i, 1);
         skippedInvalid += 1;
+        noteSkip(candidate.name, "invalid-jump");
         changed = true;
+      } else {
+        candidate.jumpTargetName = target.name;
       }
     }
   }
   const included = candidates.slice(0, 50);
   if (candidates.length > 50) {
     skippedInvalid += candidates.length - 50;
+    for (const candidate of candidates.slice(50)) {
+      noteSkip(candidate.name, "over-cap");
+    }
   }
   // The 50-server cap can cut a jump target; dependents of a cut
   // (or cascade-removed) server are skipped too, never made direct.
@@ -937,7 +1275,9 @@ export function buildSvPayload({ hosts, keys, vault } = {}) {
     capChanged = false;
     const names = new Set(included.map((c) => c.name));
     for (let i = included.length - 1; i >= 0; i--) {
-      if (included[i].jumpName && !names.has(included[i].jumpName)) {
+      if (included[i].jumpTargetName &&
+          !names.has(included[i].jumpTargetName)) {
+        noteSkip(included[i].name, "invalid-jump");
         included.splice(i, 1);
         skippedInvalid += 1;
         capChanged = true;
@@ -953,7 +1293,8 @@ export function buildSvPayload({ hosts, keys, vault } = {}) {
     host_fingerprint: null,
     cwd: "",
     tags: c.tags,
-    jumpIndex: c.jumpName ? finalIndex.get(c.jumpName) : null,
+    jumpIndex: c.jumpTargetName
+      ? finalIndex.get(c.jumpTargetName) : null,
     snippets: [], favorites: [], startup: [], env: [],
     alerts: null, schedules: [],
   }));
@@ -963,5 +1304,9 @@ export function buildSvPayload({ hosts, keys, vault } = {}) {
     },
     skippedNoCred,
     skippedInvalid,
+    skippedBadKey: skippedEncryptedKey + skippedGarbageKey,
+    skippedEncryptedKey,
+    skippedGarbageKey,
+    skippedDetails,
   };
 }

@@ -130,7 +130,11 @@ test("settings card: one message, taps edit in place and persist", async () => {
   await bot.handleUpdate(msg("/settings"));
   assert.equal(tg.sent.length, 1, "one settings card");
   const card = tg.sent[0];
-  assert.equal(card.keyboard.length, 9, "nine personalisation rows");
+  assert.equal(card.keyboard.length, 6,
+    "nine toggles two per row + back at bottom, fits screen");
+  assert.equal(card.keyboard.at(-1)[0].callback_data, "v1:menu", "back home");
+  assert.ok(card.keyboard.slice(0, 4).every((r) => r.length === 2),
+    "toggles paired");
   assert.match(card.html, /شخصی‌سازی کارت خروجی/);
   assert.match(card.html, /root@server:~\/\.\.\.\/src\/deep \(main\*\)# \[jobs 2\]/,
     "live preview with defaults");
@@ -215,7 +219,7 @@ test("settings card in English, no Persian leakage", async () => {
   const buttons = card.keyboard.flat().map((b) => b.text).join(" ");
   assert.ok(!/[\u0600-\u06FF]/.test(card.html + buttons),
     "no Persian in English settings");
-  assert.ok(buttons.includes("Git branch in header: on"));
+  assert.ok(buttons.includes("Git: on"));
 });
 
 test("settings: header placement separate default, inside, above", async () => {
@@ -245,9 +249,9 @@ test("settings: header placement separate default, inside, above", async () => {
   const card = tg.sent.at(-1);
   const placementBtn = card.keyboard.flat()
     .find((b) => b.callback_data.includes("headerPlacement"));
-  assert.match(placementBtn.text, /قاب جدا/);
+  assert.match(placementBtn.text, /جای سربرگ: جدا/);
   assert.equal(placementBtn.callback_data,
-    "v1:set:headerPlacement:inside");
+    "v1:set:headerPlacement:inside:home");
   await bot.handleUpdate(cbOn(card.messageId, placementBtn.callback_data));
   assert.equal((await store.getSettings()).headerPlacement, "inside");
   assert.match(tg.edited.at(-1).html,
@@ -259,7 +263,7 @@ test("settings: header placement separate default, inside, above", async () => {
 
   // inside -> above: plain code line over the frame (old shape).
   await bot.handleUpdate(cbOn(card.messageId,
-    "v1:set:headerPlacement:above"));
+    "v1:set:headerPlacement:above:home"));
   assert.equal((await store.getSettings()).headerPlacement, "above");
   assert.match(await run(),
     /^<code>deploy@home:\/root\$<\/code>\n<pre><code class="language-bash">file1<\/code><\/pre>$/,
@@ -270,7 +274,7 @@ test("settings: header placement separate default, inside, above", async () => {
     stdout: "", stderr: "", code: 0, cwd: "/root", git: null,
   });
   await bot.handleUpdate(cbOn(card.messageId,
-    "v1:set:headerPlacement:inside"));
+    "v1:set:headerPlacement:inside:home"));
   assert.match(await run(),
     /^<pre><code class="language-bash">deploy@home:\/root\$\nخروجی نداشت\.<\/code><\/pre>$/,
     "empty output inside the same frame");

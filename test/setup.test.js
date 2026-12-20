@@ -193,9 +193,9 @@ test("setup: valid token stored encrypted, webhook set with secret, then locked"
                     "setMyCommands", "setMyCommands"]);
   assert.deepEqual(tg.calls.slice(2).map((c) => c.body.language_code ?? null),
                    ["fa", "en", null]);
-  assert.equal(tg.calls[2].body.commands.length, 55);
-  assert.equal(tg.calls[2].body.commands[3].command, "info");
-  assert.equal(tg.calls[2].body.commands[5].command, "status");
+  assert.equal(tg.calls[2].body.commands.length, 56);
+  assert.equal(tg.calls[2].body.commands[4].command, "info");
+  assert.equal(tg.calls[2].body.commands[6].command, "status");
   assert.ok(tg.calls[3].body.commands
     .every((c) => !/[\u0600-\u06FF]/.test(c.description)));
   assert.equal(tg.calls[1].body.url, `${ORIGIN}/webhook`);

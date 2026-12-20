@@ -31,7 +31,8 @@ async function addServer(bot) {
 
 test("fixed command list is exact with Persian descriptions", () => {
   assert.deepEqual(BOT_COMMANDS, [
-    { command: "start", description: "شروع و منوی اصلی" },
+    { command: "start", description: "خانه، فهرست میزبان‌ها" },
+    { command: "exit", description: "قطع نشست و برگشت به خانه" },
     { command: "menu", description: "منوی اصلی" },
     { command: "servers", description: "فهرست سرورها" },
     { command: "info", description: "خلاصهٔ اطلاعات سرور" },
@@ -129,7 +130,7 @@ test("commands registered once on owner updates, not for strangers", async () =>
 });
 
 test("server commands route to selected server, output button-free", async () => {
-  const { tg, ssh, bot } = setup();
+  const { store, tg, ssh, bot } = setup();
   await addServer(bot);
   const expected = {
     "/status": /uptime/, "/memory": /\/proc\/meminfo/, "/disk": /df -Pk/,
@@ -144,12 +145,17 @@ test("server commands route to selected server, output button-free", async () =>
     assert.equal(card.keyboard, null, `${command} card button-free`);
     assert.ok(!card.html.includes("[ok]"), `${command} silent success`);
   }
-  // Selection survives /servers and /menu.
+  // /servers steps outside: nothing runs until explicit Connect.
   await bot.handleUpdate(msg("/servers"));
-  assert.match(tg.lastSent().html, /^<b>سرورها<\/b>\n\n<b>🟢 خانه<\/b>\n<table>/);
+  assert.match(tg.lastSent().html, /^<h2>⌂ خانه<\/h2>\n/);
   const before = ssh.execCalls.length;
+  await bot.handleUpdate(msg("/status"));
+  assert.equal(ssh.execCalls.length, before, "outside: status inert");
+  const [only] = await store.listServers();
+  await bot.handleUpdate(cb(`v1:conn:${only.id}`));
+  const beforeSuffix = ssh.execCalls.length;
   await bot.handleUpdate(msg("/status@SSH_BOT_TEST"));
-  assert.equal(ssh.execCalls.length, before + 1, "@username suffix works");
+  assert.equal(ssh.execCalls.length, beforeSuffix + 1, "@username suffix works");
 });
 
 test("no server selected: server commands ask to pick, nothing runs", async () => {
@@ -218,19 +224,17 @@ test("/files, /help, /addserver, /cancel wizard", async () => {
   await bot.handleUpdate(msg("/addserver"));
   assert.match(tg.allText(), /قدم 1 از 7/);
   await bot.handleUpdate(msg("/cancel"));
-  assert.equal((await store.getState())?.step ?? null, null);
+  assert.equal((await store.getState())?.step, "home");
   assert.match(tg.allText(), /لغو شد/);
 });
 
-test("long output is file only; stranger commands silent", async () => {
+test("long output file; stranger commands silent", async () => {
   const { tg, ssh, bot } = setup();
   await addServer(bot);
   ssh.execResult = { stdout: "x".repeat(4000), stderr: "", code: 0, cwd: "" };
   await bot.handleUpdate(msg("/oneshot seq 1 2000"));
   assert.equal(tg.documents.length, 1);
-  const progress = tg.sent[tg.sent.length - 1];
-  assert.ok(tg.deleted.includes(progress.messageId),
-    "progress card deleted, file only");
+  assert.match(tg.documents[0].filename, /\.txt$/);
   assert.ok(!tg.allText().includes("به‌صورت فایل فرستاده شد"),
     "no explanation card");
   const sentBefore = tg.sent.length + tg.edited.length;

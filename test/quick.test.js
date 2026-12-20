@@ -116,7 +116,7 @@ test("quick actions render labelled tables (fa), path on top, no title", async (
   assert.ok(card.html.startsWith("<code>deploy@home:/root$</code>"), "prompt header on top");
   assert.match(card.html, /<table>/);
   assert.match(card.html, /وضعیت/);
-  assert.match(card.html, /🟢 در دسترس/);
+  assert.match(card.html, /\[ok\] در دسترس/);
   assert.match(card.html, /آپتایم/);
   assert.match(card.html, /3 روز و 6 ساعت/);
   assert.match(card.html, /بار سیستم/);
@@ -125,7 +125,7 @@ test("quick actions render labelled tables (fa), path on top, no title", async (
   assert.match(card.html, /web-1/);
   assert.match(card.html, /یوزر/);
   assert.ok(!card.html.includes("<pre>"), "no raw block for /status");
-  assert.ok(!card.html.includes("[ok]"), "silent success");
+  assert.ok(!card.html.includes("[ok] 0"), "silent success");
 
   await bot.handleUpdate(msg("/memory"));
   card = tg.lastCard();
@@ -163,13 +163,13 @@ test("quick tables in English, no Persian leakage", async () => {
   await bot.handleUpdate(msg("/status"));
   let card = tg.lastCard();
   assert.match(card.html, /Status/);
-  assert.match(card.html, /🟢 online/);
+  assert.match(card.html, /\[ok\] online/);
   assert.match(card.html, /Uptime/);
   assert.match(card.html, /3 d 6 h/);
   assert.match(card.html, /Load average/);
   assert.match(card.html, /Hostname/);
   assert.match(card.html, /User/);
-  assert.ok(!card.html.includes("[ok]"), "silent success");
+  assert.ok(!card.html.includes("[ok] 0"), "silent success");
   assert.ok(!/[\u0600-\u06FF]/.test(card.html), "no Persian in en card");
 
   await bot.handleUpdate(msg("/memory"));

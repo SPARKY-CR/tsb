@@ -40,9 +40,60 @@ export const STRINGS = {
 
     // menu
     menu_title: "سرورها",
+    home_title: "خانه",
+    home_hint: "روی دکمهٔ هر سرور بزن تا پروفایلش باز شود.",
+    home_count_servers: "سرورها",
+    home_count_online: "در دسترس",
+    home_count_offline: "در دسترس نیست",
+    home_count_sessions: "نشست باز",
+    table_field: "بخش",
+    table_value: "مقدار",
+    profile_group_connection: "اتصال",
+    profile_group_system: "سیستم",
+    profile_group_usage: "مصرف و نشست",
+    home_expanded_hint: "جزئیات و دکمه‌های کار این سرور همین‌جا باز شده است.",
+    servers_hint: "روی یک میزبان بزن تا پروفایلش باز شود؛ وصل‌شدن فقط با دکمهٔ «وصل شو» است.",
+    home_place: "الان بیرون سرورها هستی.",
+    profile_place_other: "الان داخل سرور «{0}» هستی، نه این سرور.",
+    menu_flow_cancelled: "کار نیمه‌کاره لغو شد و به خانه برگشتی؛ چیزی اجرا نشد.",
+    short_code_ambiguous: "این کد کوتاه بین چند سرور مشترک است و هیچ‌کدام انتخاب نشد؛ از خانه روی سرور درست بزن.",
+    danger_file_failed: "فایل دستور کامل فرستاده نشد، پس دکمهٔ اجرا برداشته شد؛ دستور را کوتاه‌تر بفرست.",
+    upload_symlink_warn: "هشدار: مسیر مقصد یک پیوند نمادین است و فایل واقعیِ پشت آن جایگزین می‌شود.",
+    upload_hash_unknown_warn: "هشدار: اثر انگشت فایل فعلی خوانده نشد؛ برای امنیت جایگزینی انجام نمی‌شود.",
+    backup_too_big: "فایل پشتیبان از حد مجاز بزرگ‌تر می‌شود و ساخته نشد؛ چیزی فرستاده نشد.",
+    restore_snapshot_failed: "از وضعیت فعلی نسخهٔ برگشت گرفته نشد، پس جایگزینی انجام نشد و سرورهای فعلی دست‌نخورده ماندند.",
+    restore_rolled_back: "جایگزینی وسط کار خطا داد و وضعیت قبلی برگردانده شد.",
+    import_server_line: "سرور «{0}» با نشانی {1} و ورود با {2} وارد می‌شود.",
+    import_auth_key: "کلید",
+    import_auth_password: "رمز",
+    import_more_servers: "و {0} سرور دیگر هم در فایل است.",
+    fav_delete_ask: "سنجاق «{0}» حذف شود؟",
+    snip_delete_ask: "قطعه‌دستور «{0}» حذف شود؟",
+    inside_place: "الان داخل سرور «{0}» هستی.",
+    unknown_command: "این دستور وجود ندارد؛ برای رفتن به خانه دستور start را بزن.",
+    home_typed: "الان در خانه هستی و دستوری اجرا نشد؛ روی یک سرور بزن و بعد دکمهٔ «وصل شو» را بزن.",
+    exit_done: "نشست سرور «{0}» قطع شد و به خانه برگشتی.",
+    exit_none: "الان داخل سروری نیستی؛ این خانه است.",
     menu_empty: "هنوز سروری اضافه نشده است.",
-    menu_empty_hint: "برای افزودن اولین سرور، دستور افزودن سرور را از منوی دستورها بزن.",
+    menu_empty_hint: "با دکمهٔ «افزودن سرور» اولین سرور را اضافه کن، یا از sv وارد کن.",
     server_button: "{0} سرور {1}",
+    home_search_ask: "نام یا برچسب سرور را بفرست تا در خانه پیدایش کنم.",
+    home_filter: "نتیجهٔ جست‌وجو برای «{0}»:",
+    home_recent: "اخیر",
+    btn_home_refresh: "تازه‌سازی وضعیت",
+    btn_home_search: "جست‌وجو",
+    btn_home_add: "افزودن سرور",
+    btn_home_import: "واردات از sv",
+    btn_connect: "وصل شو",
+    btn_back_home: "بازگشت به خانه",
+    profile_hint: "این پروفایل سرور است؛ کارهایش پایین همین بخش است.",
+    profile_offline_hint: "این سرور الان در دسترس نیست؛ وصل‌شدن و فایل‌ها ممکن است خطا بدهند.",
+    home_page: "صفحهٔ {0} از {1}",
+    btn_p_status: "وضعیت",
+    btn_p_files: "فایل‌ها",
+    btn_p_sessions: "نشست‌های باز",
+    btn_p_settings: "تنظیمات نمایش",
+    btn_p_delete: "حذف سرور",
 
     // dashboard
     server_title: "سرور {0}",
@@ -86,7 +137,7 @@ export const STRINGS = {
     // help
     help_title: "راهنمای ربات",
     help_intro: "سرور را از فهرست انتخاب کن؛ بعد دستورهای سرور روی همان سرور اجرا می‌شوند و دستور دلخواه را هم می‌توانی همین‌جا بفرستی.",
-    help_note: "رمز و کلید و فایل کلید در افزودن سرور پشتیبانی می‌شود و پیام مشخصات فوراً پاک می‌شود؛ پیام دستورهایت در چت می‌ماند. روی سرورت هیچ‌چیز نصب یا عوض نمی‌شود. زبان ربات را با دستور زبان عوض کن. دستور تایپی در نشست زنده اجرا می‌شود و دستور خطرناک قبل از فرستادن به ترمینال تأیید می‌خواهد؛ داخل برنامهٔ تعاملی تأیید نیست. تا بیست نشست هم‌زمان باز می‌شود و نشست بی‌کار بعد از ده دقیقه بسته می‌شود، مگر همیشه باز ماندنش را روشن کرده باشی؛ حتی آن وقت هم بیرون‌افتادن ورکر روی پلن رایگان می‌تواند اتصال را قطع کند و دستور بعدی خودش دوباره بازش می‌کند. رمز را در نشست تایپ نکن، چون پیامش در چت می‌ماند. شکل کارت خروجی را با دستور شخصی‌سازی عوض کن؛ سربرگ پرامپت یا فقط مسیر و جایش، شاخهٔ گیت، ساعت، کارهای پس‌زمینه، کوتاه‌کردن مسیر، خط جداکننده و خط پایان دستور آنجاست. هنگام اجرای دستور یک کارت انتظار می‌آید و همان کارت خروجی می‌شود. قطعه‌دستور چندخطی با متغیر، تاریخچه و اجرای دوباره، نمای امنیتی، دنبال‌کردن زندهٔ لاگ، برچسب و جست‌وجوی سرور، خروجی متنی نشست، دستورهای آغاز نشست و متغیرهای محیطی هر سرور هم از منوی دستورها در دسترس است. نشست ماندگار، دانلود و آپلود و ویرایش فایل، هشدار خودکار، اجرای گروهی روی سرورها، ساخت و نصب کلید، پشتیبان رمزدار و دستور زمان‌بندی‌شده هم در منوی دستورها هست و روی سرور فقط همان کاری انجام می‌شود که خودت صریح خواسته و تأیید کرده‌ای. واردکردن سرورها از برنامهٔ sv با دستور importsv هم ممکن است؛ پشتیبان رمزدار آن رمزها و کلیدها را می‌آورد و خروجی ساده‌اش هیچ‌کدام را ندارد.",
+    help_note: "رمز و کلید و فایل کلید در افزودن سرور پشتیبانی می‌شود و پیام مشخصات فوراً پاک می‌شود؛ پیام دستورهایت در چت می‌ماند. روی سرورت هیچ‌چیز نصب یا عوض نمی‌شود. زبان ربات را با دستور زبان عوض کن. دستور تایپی در نشست زنده اجرا می‌شود و دستور خطرناک قبل از فرستادن به ترمینال تأیید می‌خواهد؛ داخل برنامهٔ تعاملی تأیید نیست. تا بیست نشست هم‌زمان باز می‌شود و نشست بی‌کار بعد از ده دقیقه بسته می‌شود، مگر همیشه باز ماندنش را روشن کرده باشی؛ حتی آن وقت هم بیرون‌افتادن ورکر روی پلن رایگان می‌تواند اتصال را قطع کند و دستور بعدی خودش دوباره بازش می‌کند. رمز را در نشست تایپ نکن، چون پیامش در چت می‌ماند. شکل کارت خروجی را با دستور شخصی‌سازی عوض کن؛ سربرگ پرامپت یا فقط مسیر و جایش، شاخهٔ گیت، ساعت، کارهای پس‌زمینه، کوتاه‌کردن مسیر، خط جداکننده و خط پایان دستور آنجاست. هنگام اجرای دستور یک کارت انتظار می‌آید و همان کارت خروجی می‌شود. قطعه‌دستور چندخطی با متغیر، تاریخچه و اجرای دوباره، نمای امنیتی، دنبال‌کردن زندهٔ لاگ، برچسب و جست‌وجوی سرور، خروجی متنی نشست، دستورهای آغاز نشست و متغیرهای محیطی هر سرور هم از منوی دستورها در دسترس است. نشست ماندگار، دانلود و آپلود و ویرایش فایل، هشدار خودکار، اجرای گروهی روی سرورها، ساخت و نصب کلید، پشتیبان رمزدار و دستور زمان‌بندی‌شده هم در منوی دستورها هست و روی سرور فقط همان کاری انجام می‌شود که خودت صریح خواسته و تأیید کرده‌ای. خانه با دستور start فهرست میزبان‌هاست؛ روی میزبان بزن تا پروفایلش باز شود و فقط دکمهٔ «وصل شو» نشست باز می‌کند؛ با دستور exit همان نشست قطع و به خانه برگرد. واردکردن سرورها از برنامهٔ sv با دستور importsv هم ممکن است؛ پشتیبان رمزدار آن رمزها و کلیدها را می‌آورد و خروجی ساده‌اش هیچ‌کدام را ندارد.",
 
 
     // output-card settings (/settings)
@@ -109,6 +160,22 @@ export const STRINGS = {
     set_exit_silent: "موفق ساکت",
     set_exit_always: "همیشه نشان بده",
     set_took: "زمان دستور کند از {0} ثانیه",
+    btn_set_header: "سربرگ",
+    btn_set_header_prompt: "پرامپت",
+    btn_set_header_path: "مسیر",
+    btn_set_placement: "جای سربرگ",
+    btn_set_placement_separate: "جدا",
+    btn_set_placement_inside: "داخل",
+    btn_set_placement_above: "بالا",
+    btn_set_git: "گیت",
+    btn_set_clock: "ساعت تهران",
+    btn_set_jobs: "کار پس‌زمینه",
+    btn_set_shorten: "مسیر کوتاه",
+    btn_set_separator: "جداکننده",
+    btn_set_exit: "پایان دستور",
+    btn_set_exit_silent: "ساکت",
+    btn_set_exit_always: "همیشه",
+    btn_set_took: "کند از {0} ثانیه",
     set_on: "روشن",
     set_off: "خاموش",
 
@@ -121,7 +188,8 @@ export const STRINGS = {
 
     // generic buttons
     btn_cancel: "لغو",
-    btn_back_server: "بازگشت به سرور",
+    btn_back_server: "بازگشت به نمای سرور",
+    btn_back_profile: "بازگشت به پروفایل",
     btn_back_files: "بازگشت به فایل‌ها",
     btn_delete: "حذف",
 
@@ -153,6 +221,7 @@ export const STRINGS = {
     btn_sudo_yes: "بله، رمز sudo دارم",
     btn_sudo_no: "نه، لازم نیست",
     ask_sudo_password: "رمز sudo را بفرست؛ پیامش فوراً پاک می‌شود.",
+    sudo_password_bad: "این رمز sudo چندخطی است و قبول نمی‌شود؛ رمز را در یک خط بفرست.",
     summary_title: "خلاصهٔ سرور تازه",
     summary_name: "نام",
     summary_address: "آدرس",
@@ -179,6 +248,7 @@ export const STRINGS = {
     err_timeout: "زمان اتصال یا اجرای دستور تمام شد.",
     err_connection: "اتصال به سرور برقرار نشد. آدرس و پورت را بررسی کن؛ سرور باید آی‌پی عمومی داشته باشد و دامنه‌اش نباید پشت پروکسی کلودفلر باشد.",
     err_generic: "اتصال یا اجرای دستور ناموفق بود.",
+    err_protocol: "سرور اتصال SSH را در میانهٔ راه قطع کرد یا الگوریتم مشترکی پیدا نشد.",
     cred_unreadable: "مشخصات این سرور خوانده نشد؛ سرور را حذف و دوباره اضافه کن.",
 
     // keyboard-interactive
@@ -311,6 +381,7 @@ export const STRINGS = {
     sudo_password_wrong: "رمز سودوی ذخیره‌شده برای سرور {0} قبول نشد؛ سودو لغو شد و نشست با کاربر معمولی ادامه دارد.",
     hostkey_saved: "کلید تازه ثبت شد.",
     owner_claimed: "مالک ربات ثبت شد.",
+    setup_code_deleted: "کد راه‌اندازی را پاک کردم و چیزی اجرا نشد؛ این کد را دیگر نفرست.",
     wizard_secret_expired: "مهلت آن مرحله تمام شده بود و پیامت را پاک کردم؛ افزودن سرور را از اول شروع کن.",
     stray_file: "فایل را پاک کردم؛ اول سرور را انتخاب کن یا دستور آپلود را بزن، بعد فایل را بفرست.",
     stray_secret: "این پیام شبیه کلید بود و پاکش کردم؛ کلید را فقط در مرحلهٔ افزودن سرور بفرست.",
@@ -492,6 +563,7 @@ export const STRINGS = {
     multi_no_servers: "هنوز سروری اضافه نشده است.",
     multi_danger_body: "این دستور روی {0} سرور اجرا می‌شود؛ نامشان این‌هاست.",
     multi_summary: "اجرای گروهی تمام شد؛ {0} سرور موفق و {1} سرور ناموفق بود.",
+    multi_progress: "اجرای گروهی روی {0} سرور",
     multi_failed_card: "اجرا روی سرور {0} انجام نشد؛ {1}",
     multi_timeout: "زمان اجرا روی این سرور تمام شد.",
     multi_target_gone: "یکی از سرورهای این اجرای گروهی دیگر نیست و برای امنیت هیچ‌کدام اجرا نشد؛ دستور را دوباره بفرست.",
@@ -618,9 +690,60 @@ export const STRINGS = {
     size_mb: "{0} MB",
 
     menu_title: "Servers",
+    home_title: "Home",
+    home_hint: "Tap a server button to open its profile.",
+    home_count_servers: "Servers",
+    home_count_online: "Online",
+    home_count_offline: "Offline",
+    home_count_sessions: "Sessions",
+    table_field: "Field",
+    table_value: "Value",
+    profile_group_connection: "Connection",
+    profile_group_system: "System",
+    profile_group_usage: "Usage & sessions",
+    home_expanded_hint: "This server\u2019s details and action buttons are open here.",
+    servers_hint: "Tap a host to open its profile; only the Connect button connects.",
+    home_place: "You are outside the servers.",
+    profile_place_other: "You are inside server \"{0}\", not this one.",
+    menu_flow_cancelled: "The unfinished flow was cancelled and you are back home; nothing ran.",
+    short_code_ambiguous: "That short code matches several servers, so none was picked; tap the right server at home.",
+    danger_file_failed: "The full-command file could not be sent, so the run button was removed; send a shorter command.",
+    upload_symlink_warn: "Warning: the destination is a symlink; the real file behind it will be replaced.",
+    upload_hash_unknown_warn: "Warning: the current file fingerprint could not be read; for safety it will not be replaced.",
+    backup_too_big: "The backup would exceed the size limit, so it was not created and nothing was sent.",
+    restore_snapshot_failed: "A rollback snapshot of the current state could not be taken, so replace did not run and current servers are untouched.",
+    restore_rolled_back: "Replace failed midway and the previous state was rolled back.",
+    import_server_line: "Server \"{0}\" at {1} with {2} login will be imported.",
+    import_auth_key: "key",
+    import_auth_password: "password",
+    import_more_servers: "And {0} more servers are in the file.",
+    fav_delete_ask: "Delete the pin \"{0}\"?",
+    snip_delete_ask: "Delete snippet \"{0}\"?",
+    inside_place: "You are inside server \"{0}\".",
+    unknown_command: "That command does not exist; use /start to open home.",
+    home_typed: "You are at home and nothing ran; tap a server, then its Connect button.",
+    exit_done: "Disconnected from server \"{0}\"; back home.",
+    exit_none: "You are not inside a server; this is home.",
     menu_empty: "No servers added yet.",
-    menu_empty_hint: "Use the add-server command from the command menu to add the first server.",
+    menu_empty_hint: "Tap Add server for the first server, or import from sv.",
     server_button: "{0} Server {1}",
+    home_search_ask: "Send a server name or tag and I will find it at home.",
+    home_filter: "Search results for \"{0}\":",
+    home_recent: "Recent",
+    btn_home_refresh: "Refresh status",
+    btn_home_search: "Search",
+    btn_home_add: "Add server",
+    btn_home_import: "Import from sv",
+    btn_connect: "Connect",
+    btn_back_home: "Back home",
+    profile_hint: "This is the server profile; its actions are at the end of this section.",
+    profile_offline_hint: "This server is offline right now; Connect and Files may fail.",
+    home_page: "Page {0} of {1}",
+    btn_p_status: "Status",
+    btn_p_files: "Files",
+    btn_p_sessions: "Open sessions",
+    btn_p_settings: "Display settings",
+    btn_p_delete: "Delete server",
 
     server_title: "Server {0}",
     dash_status: "Status",
@@ -661,7 +784,7 @@ export const STRINGS = {
 
     help_title: "Bot help",
     help_intro: "Pick a server from the list; server commands then run on that server, and you can also send any command right here.",
-    help_note: "Password, key text and key files are supported when adding a server, and the credentials message is deleted at once; your command messages stay in the chat. Nothing is installed or changed on your server. Use the language command to switch the bot language. Typed commands run in a live session and a dangerous command asks for confirmation before it is sent to the terminal; inside an interactive program there is no confirmation. Up to 20 sessions can be open at once and an idle session closes after 10 minutes unless keep-alive is on; even then free-plan Worker eviction can drop the connection and the next command reopens it. Do not type passwords in the session, because the message stays in the chat. Use the settings command to personalise the output card: prompt or path-only header and its placement, git branch, clock, background jobs, path shortening, separator line, the command status line. While a command runs one waiting card shows, and it edits itself into the output card. Multi-line snippets with variables, command history with rerun, the security view, live log follow, server tags and search, session transcript export, startup commands and per-server environment variables are in the command menu too. Persistent tmux/screen sessions, file download/upload/edit, automatic alerts, group runs across servers, key generation and install, encrypted backup/restore and scheduled commands are in the command menu too, and the only changes made on a server are the ones you explicitly asked for and confirmed. Importing servers from sv with the importsv command is supported too; its encrypted backup brings passwords and keys, while a plain export has neither.",
+    help_note: "Password, key text and key files are supported when adding a server, and the credentials message is deleted at once; your command messages stay in the chat. Nothing is installed or changed on your server. Use the language command to switch the bot language. Typed commands run in a live session and a dangerous command asks for confirmation before it is sent to the terminal; inside an interactive program there is no confirmation. Up to 20 sessions can be open at once and an idle session closes after 10 minutes unless keep-alive is on; even then free-plan Worker eviction can drop the connection and the next command reopens it. Do not type passwords in the session, because the message stays in the chat. Use the settings command to personalise the output card: prompt or path-only header and its placement, git branch, clock, background jobs, path shortening, separator line, the command status line. While a command runs one waiting card shows, and it edits itself into the output card. Multi-line snippets with variables, command history with rerun, the security view, live log follow, server tags and search, session transcript export, startup commands and per-server environment variables are in the command menu too. Persistent tmux/screen sessions, file download/upload/edit, automatic alerts, group runs across servers, key generation and install, encrypted backup/restore and scheduled commands are in the command menu too, and the only changes made on a server are the ones you explicitly asked for and confirmed. Home (/start) is the host list; tap a host to open its profile and only the Connect button opens a session; /exit disconnects that session and returns home. Importing servers from sv with the importsv command is supported too; its encrypted backup brings passwords and keys, while a plain export has neither.",
 
 
     // output-card settings (/settings)
@@ -684,6 +807,22 @@ export const STRINGS = {
     set_exit_silent: "silent success",
     set_exit_always: "always show",
     set_took: "Slow-command time from {0}s",
+    btn_set_header: "Header",
+    btn_set_header_prompt: "prompt",
+    btn_set_header_path: "path",
+    btn_set_placement: "Placement",
+    btn_set_placement_separate: "separate",
+    btn_set_placement_inside: "inside",
+    btn_set_placement_above: "above",
+    btn_set_git: "Git",
+    btn_set_clock: "Tehran clock",
+    btn_set_jobs: "Jobs",
+    btn_set_shorten: "Shorten",
+    btn_set_separator: "Separator",
+    btn_set_exit: "Status line",
+    btn_set_exit_silent: "silent",
+    btn_set_exit_always: "always",
+    btn_set_took: "Slow from {0}s",
     set_on: "on",
     set_off: "off",
 
@@ -694,7 +833,8 @@ export const STRINGS = {
     language_en: "English",
 
     btn_cancel: "Cancel",
-    btn_back_server: "Back to server",
+    btn_back_server: "Back to server view",
+    btn_back_profile: "Back to profile",
     btn_back_files: "Back to files",
     btn_delete: "Delete",
 
@@ -725,6 +865,7 @@ export const STRINGS = {
     btn_sudo_yes: "Yes, I have a sudo password",
     btn_sudo_no: "No, not needed",
     ask_sudo_password: "Send the sudo password; its message is deleted at once.",
+    sudo_password_bad: "That sudo password spans several lines and is not accepted; send it on one line.",
     summary_title: "New server summary",
     summary_name: "Name",
     summary_address: "Address",
@@ -750,6 +891,7 @@ export const STRINGS = {
     err_timeout: "The connection or command timed out.",
     err_connection: "Could not connect to the server. Check the address and port; the server needs a public IP and its domain must not be behind the Cloudflare proxy.",
     err_generic: "The connection or command failed.",
+    err_protocol: "The server dropped the SSH connection mid-handshake, or no common algorithm was found.",
     cred_unreadable: "This server's credentials could not be read; delete the server and add it again.",
 
     ki_prompt: "Server {0} asks: {1}\nSend the answer here; the answer message is deleted. Send the cancel command to cancel.",
@@ -874,6 +1016,7 @@ export const STRINGS = {
     sudo_password_wrong: "The stored sudo password for server {0} was rejected; sudo was cancelled and the session continues as the normal user.",
     hostkey_saved: "The new key was saved.",
     owner_claimed: "You are now the bot owner.",
+    setup_code_deleted: "I deleted the setup code and nothing ran; do not send that code again.",
     wizard_secret_expired: "That step had timed out and I deleted your message; start adding the server again.",
     stray_file: "I deleted the file; pick a server first or use the upload command, then send the file.",
     stray_secret: "That message looked like a key and I deleted it; send keys only while adding a server.",
@@ -1053,6 +1196,7 @@ export const STRINGS = {
     multi_no_servers: "No server has been added yet.",
     multi_danger_body: "This command will run on {0} servers; their names are below.",
     multi_summary: "Group run finished; {0} servers succeeded and {1} failed.",
+    multi_progress: "Group run on {0} servers",
     multi_failed_card: "Running on server {0} failed; {1}",
     multi_timeout: "The run timed out on this server.",
     multi_target_gone: "One target of this group run no longer exists, so for safety none of them ran; send the command again.",
@@ -1161,9 +1305,11 @@ export const STRINGS = {
 
 export function t(lang, key, ...args) {
   const table = STRINGS[normalizeLang(lang)];
-  let value = table[key] ?? STRINGS[DEFAULT_LANG][key] ?? key;
-  args.forEach((arg, i) => {
-    value = value.replaceAll(`{${i}}`, String(arg));
-  });
-  return value;
+  const value = table[key] ?? STRINGS[DEFAULT_LANG][key] ?? key;
+  // Single pass with a replacer function: an argument that itself
+  // contains "{1}" or "$&" (a crafted server name, say) must stay
+  // literal, never splice another argument into its place or
+  // resurrect the placeholder (round 40-21).
+  return value.replace(/\{(\d+)\}/g, (match, index) =>
+    Number(index) < args.length ? String(args[Number(index)]) : match);
 }

@@ -258,6 +258,11 @@ test("R12: output flood caps on one-shot, multi, session and follow paths", asyn
   assert.equal(tg.documents.length, 1, "one-shot long output is one file");
   assert.ok(tg.documents[0].bytes.length <= 512000 + 200,
     "file body capped");
+  // File caption is the previous simple one-sentence style.
+  const cap = tg.documents[0].caption;
+  assert.ok(!cap.includes("<blockquote>"), "no fancy caption frame");
+  assert.match(cap, /خانه/, "caption names the server");
+  assert.ok(cap.length <= 1024, "caption within Telegram cap");
 
   await addServer(bot, { name: "دوم", host: "203.0.113.11" });
   tg.documents.length = 0;
@@ -667,7 +672,7 @@ test("R15: fa/en key and placeholder parity; no English-led Persian lines", () =
   }
   for (const lang of ["fa", "en"]) {
     const commands = botCommands(lang);
-    assert.equal(commands.length, 55);
+    assert.equal(commands.length, 56);
     for (const c of commands) {
       assert.ok(c.description.length > 0 && c.description.length <= 256,
         `${lang} ${c.command} description length`);
@@ -748,10 +753,19 @@ test("R15: long lists stay within one card (menu, mux, schedules)", async () => 
   const menu = [...tg.sent, ...tg.edited].sort((a, b) => a.seq - b.seq).at(-1);
   assert.ok(menu.html.length < 4096,
     `menu html ${menu.html.length} fits one card`);
-  assert.ok(!menu.html.includes("<table>"),
-    "compact menu drops per-server tables");
-  assert.equal((menu.keyboard ?? []).flat().length, 30,
-    "every server still pickable");
+  assert.equal((menu.html.match(/<table>/g) ?? []).length, 1,
+    "compact menu: only the counts table, no per-server tables");
+  const buttonTexts = (menu.keyboard ?? []).flat().map((b) => b.text);
+  assert.equal(buttonTexts.length, 20, "15 paged + next + home actions");
+  assert.equal(
+    (menu.keyboard ?? []).flat()
+      .filter((b) => b.callback_data.startsWith("v1:prof:")).length, 15,
+    "first page pickable via real buttons");
+  await bot.handleUpdate(cb("v1:homepage:1"));
+  const menu2 = [...tg.sent, ...tg.edited].sort((a, b) => a.seq - b.seq).at(-1);
+  assert.equal((menu2.keyboard ?? []).flat()
+    .filter((b) => b.callback_data.startsWith("v1:prof:")).length, 15,
+    "second page has the rest");
 
   const sessions = Array.from({ length: 50 }, (_, i) =>
     `T ${b64(`sess-${i} 1 0`)}`).join("\n");
@@ -760,6 +774,7 @@ test("R15: long lists stay within one card (menu, mux, schedules)", async () => 
       ? `__TMUX_YES__\n${sessions}\n__SCREEN_NO__\n` : "",
     stderr: "", code: 0, cwd: "",
   });
+  await bot.handleUpdate(cb(`v1:conn:${serverId}`));
   await bot.handleUpdate(msg("/tmux"));
   const mux = [...tg.sent, ...tg.edited].sort((a, b) => a.seq - b.seq).at(-1);
   assert.ok(mux.html.length < 4096, `mux html ${mux.html.length}`);
